@@ -1,0 +1,4 @@
+-------------------------------------------------------------------------------
+Test set: com.believeus.location.CorsConfigurationIntegrationTest
+-------------------------------------------------------------------------------
+Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.734 s -- in com.believeus.location.CorsConfigurationIntegrationTest
