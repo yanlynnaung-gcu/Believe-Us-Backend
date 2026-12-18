@@ -31,7 +31,8 @@ public class SecurityConfig {
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .headers(headers -> headers.frameOptions(HeadersConfigurer.FrameOptionsConfig::disable))
                 .authorizeHttpRequests(auth -> auth
-                        // Public endpoints: Auth, WebSocket Handshake, Uploads, H2 Console
+                        // Public endpoints: Health, Auth, WebSocket Handshake, Uploads, H2 Console
+                        .requestMatchers("/health").permitAll()
                         .requestMatchers("/api/v1/auth/**").permitAll()
                         .requestMatchers("/ws/**").permitAll()
                         .requestMatchers("/uploads/**", "/avatars/**", "/covers/**", "/audio/**").permitAll()
