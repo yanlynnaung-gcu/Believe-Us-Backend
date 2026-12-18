@@ -28,6 +28,9 @@ public class MailConfig {
     @Value("${spring.mail.default-encoding:UTF-8}")
     private String defaultEncoding;
 
+    @Value("${spring.mail.properties.mail.smtp.ssl.trust:*}")
+    private String sslTrust;
+
     @Bean
     public JavaMailSender javaMailSender() {
         JavaMailSenderImpl mailSender = new JavaMailSenderImpl();
@@ -39,15 +42,15 @@ public class MailConfig {
         // Strip spaces often present in Google App Passwords (e.g. "abcd efgh ijkl mnop")
         String cleanPassword = password != null ? password.replaceAll("\\s+", "") : "";
 
-        if (!cleanUser.isBlank()) {
+        if (!cleanUser.isBlank() && !cleanPassword.isBlank()) {
             mailSender.setUsername(cleanUser);
-            log.info("📧 JavaMailSender initialized with username: {}", cleanUser);
-        } else {
-            log.warn("⚠️ JavaMailSender initialized with NO username. Live SMTP delivery will be skipped.");
-        }
-
-        if (!cleanPassword.isBlank()) {
             mailSender.setPassword(cleanPassword);
+            log.info("📧 JavaMailSender initialized with host {}:{} and username: {}", host, port, cleanUser);
+        } else if (!cleanUser.isBlank()) {
+            mailSender.setUsername(cleanUser);
+            log.warn("⚠️ JavaMailSender initialized with username '{}' but NO password. SMTP auth may fail.", cleanUser);
+        } else {
+            log.warn("⚠️ JavaMailSender initialized with NO SMTP credentials. Will use HTTP Email API or dev fallback if configured.");
         }
 
         Properties props = mailSender.getJavaMailProperties();
@@ -64,7 +67,7 @@ public class MailConfig {
             props.put("mail.smtp.starttls.required", "true");
         }
 
-        props.put("mail.smtp.ssl.trust", "*");
+        props.put("mail.smtp.ssl.trust", (sslTrust != null && !sslTrust.isBlank()) ? sslTrust.trim() : "*");
         props.put("mail.smtp.ssl.protocols", "TLSv1.2 TLSv1.3");
         props.put("mail.smtp.connectiontimeout", "10000");
         props.put("mail.smtp.timeout", "10000");

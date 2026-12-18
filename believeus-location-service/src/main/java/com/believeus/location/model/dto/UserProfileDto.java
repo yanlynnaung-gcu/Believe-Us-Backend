@@ -27,10 +27,16 @@ public class UserProfileDto {
     private Boolean isOnline;
     private String fcmToken;
     private LocalDateTime anniversaryDate;
+    private Boolean isProfileComplete;
     private LocalDateTime createdAt;
 
     public static UserProfileDto fromEntity(UserEntity entity) {
         if (entity == null) return null;
+        boolean profileComplete = entity.getBirthday() != null
+                || (entity.getDisplayName() != null
+                && !entity.getDisplayName().isBlank()
+                && !"My Love".equals(entity.getDisplayName())
+                && !"Couple Member".equals(entity.getDisplayName()));
         return UserProfileDto.builder()
                 .id(entity.getId())
                 .email(entity.getEmail())
@@ -47,6 +53,7 @@ public class UserProfileDto {
                 .isOnline(entity.getIsOnline())
                 .fcmToken(entity.getFcmToken())
                 .anniversaryDate(entity.getAnniversaryDate())
+                .isProfileComplete(profileComplete)
                 .createdAt(entity.getCreatedAt())
                 .build();
     }

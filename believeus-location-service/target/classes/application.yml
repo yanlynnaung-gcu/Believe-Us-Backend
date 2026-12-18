@@ -46,6 +46,19 @@ believeus:
   jwt:
     secret: ${JWT_SECRET:believeus_sacred_couple_jwt_secret_key_2026_super_secure_multi_couple_prod}
     expiration-seconds: 31536000 # 1 year
+  otp:
+    expiration-seconds: ${OTP_EXPIRATION_SECONDS:300}
+    resend-cooldown-seconds: ${OTP_RESEND_COOLDOWN_SECONDS:45}
+    max-attempts: ${OTP_MAX_ATTEMPTS:5}
+  email:
+    from-address: ${SPRING_MAIL_FROM:${SPRING_MAIL_USERNAME:}}
+    from-name: ${EMAIL_FROM_NAME:Believe-Us}
+    resend:
+      api-key: ${RESEND_API_KEY:}
+      from-email: ${RESEND_FROM_EMAIL:Believe-Us <onboarding@resend.dev>}
+    brevo:
+      api-key: ${BREVO_API_KEY:}
+      from-email: ${BREVO_FROM_EMAIL:${SPRING_MAIL_FROM:${SPRING_MAIL_USERNAME:}}}
   redis:
     pubsub:
       enabled: ${REDIS_PUBSUB_ENABLED:false}

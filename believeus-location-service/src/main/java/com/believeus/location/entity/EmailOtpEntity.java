@@ -30,6 +30,12 @@ public class EmailOtpEntity {
     @Builder.Default
     private boolean verified = false;
 
+    @Builder.Default
+    private Integer attemptCount = 0;
+
+    @Column(length = 32)
+    private String purpose;
+
     @Column(nullable = false)
     private LocalDateTime createdAt;
 
@@ -37,6 +43,9 @@ public class EmailOtpEntity {
     protected void onCreate() {
         if (createdAt == null) {
             createdAt = LocalDateTime.now();
+        }
+        if (attemptCount == null) {
+            attemptCount = 0;
         }
     }
 }

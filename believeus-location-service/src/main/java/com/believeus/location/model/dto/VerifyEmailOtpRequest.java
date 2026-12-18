@@ -19,4 +19,8 @@ public class VerifyEmailOtpRequest {
     @NotBlank(message = "Verification code is required")
     @Size(min = 6, max = 6, message = "OTP code must be 6 digits")
     private String otp;
+
+    private String deviceId;
+
+    private String deviceName;
 }

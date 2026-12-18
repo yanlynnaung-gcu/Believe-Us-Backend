@@ -1,12 +1,10 @@
 package com.believeus.location.service;
 
 import com.believeus.location.entity.CoupleSpaceEntity;
-import com.believeus.location.entity.EmailOtpEntity;
 import com.believeus.location.entity.UserEntity;
 import com.believeus.location.model.LoginTicket;
 import com.believeus.location.model.dto.*;
 import com.believeus.location.repository.CoupleSpaceRepository;
-import com.believeus.location.repository.EmailOtpRepository;
 import com.believeus.location.repository.UserRepository;
 import com.believeus.location.websocket.SyncWebSocketHandler;
 import lombok.RequiredArgsConstructor;
@@ -27,7 +25,6 @@ public class AuthService {
 
     private final UserRepository userRepository;
     private final CoupleSpaceRepository coupleSpaceRepository;
-    private final EmailOtpRepository emailOtpRepository;
     private final EmailService emailService;
     private final PasswordEncoder passwordEncoder;
     private final JwtTokenService jwtTokenService;
@@ -37,10 +34,11 @@ public class AuthService {
     @Transactional
     public Map<String, Object> sendEmailOtp(SendEmailOtpRequest request) {
         String email = request.getEmail().trim().toLowerCase();
-        emailService.generateAndSendOtp(email);
+        emailService.generateAndSendOtp(email, EmailService.OtpPurpose.LOGIN);
         return Map.of(
                 "message", "A 6-digit verification code has been sent to " + email,
-                "expiresInSeconds", 300
+                "expiresInSeconds", emailService.getOtpExpirationSeconds(),
+                "resendCooldownSeconds", emailService.getResendCooldownSeconds()
         );
     }
 
@@ -50,10 +48,11 @@ public class AuthService {
         if (!userRepository.existsByEmailIgnoreCase(email)) {
             throw new IllegalArgumentException("No account found with this email: " + email + ". Please check your email or sign up.");
         }
-        emailService.generateAndSendOtp(email);
+        emailService.generateAndSendOtp(email, EmailService.OtpPurpose.PASSWORD_RESET);
         return Map.of(
                 "message", "A 6-digit verification code has been sent to " + email,
-                "expiresInSeconds", 300
+                "expiresInSeconds", emailService.getOtpExpirationSeconds(),
+                "resendCooldownSeconds", emailService.getResendCooldownSeconds()
         );
     }
 
@@ -65,20 +64,7 @@ public class AuthService {
         UserEntity user = userRepository.findByEmailIgnoreCase(normalizedEmail)
                 .orElseThrow(() -> new IllegalArgumentException("No account found with this email: " + normalizedEmail));
 
-        EmailOtpEntity otp = emailOtpRepository
-                .findTopByEmailIgnoreCaseAndVerifiedFalseOrderByCreatedAtDesc(normalizedEmail)
-                .orElseThrow(() -> new IllegalArgumentException("No active verification code found for " + normalizedEmail + ". Please request a new code."));
-
-        if (otp.getExpiresAt().isBefore(LocalDateTime.now())) {
-            throw new IllegalArgumentException("Verification code has expired. Please request a new code.");
-        }
-
-        if (!otp.getOtpCode().equals(code)) {
-            throw new IllegalArgumentException("Invalid 6-digit verification code. Please check your email.");
-        }
-
-        otp.setVerified(true);
-        emailOtpRepository.save(otp);
+        emailService.verifyOtp(normalizedEmail, code);
 
         user.setPasswordHash(passwordEncoder.encode(request.getNewPassword()));
         user.setUpdatedAt(LocalDateTime.now());
@@ -97,20 +83,7 @@ public class AuthService {
         String normalizedEmail = request.getEmail().trim().toLowerCase();
         String code = request.getOtp().trim();
 
-        EmailOtpEntity otp = emailOtpRepository
-                .findTopByEmailIgnoreCaseAndVerifiedFalseOrderByCreatedAtDesc(normalizedEmail)
-                .orElseThrow(() -> new IllegalArgumentException("No active verification code found for " + normalizedEmail + ". Please request a new code."));
-
-        if (otp.getExpiresAt().isBefore(LocalDateTime.now())) {
-            throw new IllegalArgumentException("Verification code has expired. Please request a new code.");
-        }
-
-        if (!otp.getOtpCode().equals(code)) {
-            throw new IllegalArgumentException("Invalid 6-digit verification code. Please check your email.");
-        }
-
-        otp.setVerified(true);
-        emailOtpRepository.save(otp);
+        emailService.verifyOtp(normalizedEmail, code);
 
         UserEntity user = userRepository.findByEmailIgnoreCase(normalizedEmail).orElse(null);
         boolean isNew = false;
@@ -125,12 +98,21 @@ public class AuthService {
                     .role("BOYFRIEND")
                     .batteryLevel(100)
                     .isOnline(true)
+                    .currentDeviceId(request.getDeviceId())
+                    .currentDeviceName(request.getDeviceName() != null && !request.getDeviceName().isBlank()
+                            ? request.getDeviceName()
+                            : "Mobile App")
                     .createdAt(LocalDateTime.now())
                     .updatedAt(LocalDateTime.now())
                     .build();
             user = userRepository.save(user);
             log.info("Created new user via Email OTP: {} ({})", user.getId(), user.getEmail());
         } else {
+            AuthResponse intercepted = maybeInterceptSecondaryDeviceLogin(user, request.getDeviceId(), request.getDeviceName());
+            if (intercepted != null) {
+                return intercepted;
+            }
+            applyDeviceSession(user, request.getDeviceId(), request.getDeviceName());
             user.setIsOnline(true);
             userRepository.save(user);
             log.info("Existing user verified via Email OTP: {} ({})", user.getId(), user.getEmail());
@@ -142,6 +124,7 @@ public class AuthService {
                 .token(token)
                 .user(UserProfileDto.fromEntity(user))
                 .isNewUser(isNew)
+                .requiresApproval(false)
                 .message(isNew ? "Email verified! Please complete your couple profile." : "Welcome back, " + user.getDisplayName() + "!")
                 .build();
     }
@@ -199,44 +182,12 @@ public class AuthService {
             throw new IllegalArgumentException("Incorrect password. Please try again.");
         }
 
-        // Strict Single-Device Session Security:
-        // If an active session exists on another device, intercept and require primary device approval.
-        boolean isOnline = syncWebSocketHandler.isUserOnline(user.getId());
-        boolean isDifferentDevice = user.getCurrentDeviceId() != null
-                && !user.getCurrentDeviceId().isBlank()
-                && request.getDeviceId() != null
-                && !request.getDeviceId().isBlank()
-                && !user.getCurrentDeviceId().equals(request.getDeviceId());
-
-        if (isOnline && isDifferentDevice) {
-            LoginTicket ticket = loginTicketService.createTicket(
-                    user.getId(),
-                    request.getDeviceId(),
-                    request.getDeviceName()
-            );
-
-            // Broadcast real-time WebSocket alert event to active primary device
-            syncWebSocketHandler.sendToUser(user.getId(), "DEVICE_LOGIN_ATTEMPT", Map.of(
-                    "ticketId", ticket.getTicketId(),
-                    "deviceId", request.getDeviceId(),
-                    "deviceName", ticket.getTargetDeviceName(),
-                    "attemptedAt", System.currentTimeMillis()
-            ));
-
-            log.info("[Single-Device Security] Intercepted login attempt for user '{}' from device '{}' ({}). Approval requested from primary device '{}'.",
-                    user.getId(), request.getDeviceId(), ticket.getTargetDeviceName(), user.getCurrentDeviceId());
-
-            return AuthResponse.builder()
-                    .requiresApproval(true)
-                    .loginTicketId(ticket.getTicketId())
-                    .message("Login attempt detected from a new device. Approval requested from your active primary device.")
-                    .build();
+        AuthResponse intercepted = maybeInterceptSecondaryDeviceLogin(user, request.getDeviceId(), request.getDeviceName());
+        if (intercepted != null) {
+            return intercepted;
         }
 
-        if (request.getDeviceId() != null && !request.getDeviceId().isBlank()) {
-            user.setCurrentDeviceId(request.getDeviceId());
-            user.setCurrentDeviceName(request.getDeviceName() != null ? request.getDeviceName() : "Mobile App");
-        }
+        applyDeviceSession(user, request.getDeviceId(), request.getDeviceName());
         user.setIsOnline(true);
         userRepository.save(user);
 
@@ -249,6 +200,43 @@ public class AuthService {
                 .requiresApproval(false)
                 .message("Welcome back, " + user.getDisplayName() + "!")
                 .build();
+    }
+
+    private AuthResponse maybeInterceptSecondaryDeviceLogin(UserEntity user, String deviceId, String deviceName) {
+        boolean isOnline = syncWebSocketHandler.isUserOnline(user.getId());
+        boolean isDifferentDevice = user.getCurrentDeviceId() != null
+                && !user.getCurrentDeviceId().isBlank()
+                && deviceId != null
+                && !deviceId.isBlank()
+                && !user.getCurrentDeviceId().equals(deviceId);
+
+        if (!isOnline || !isDifferentDevice) {
+            return null;
+        }
+
+        LoginTicket ticket = loginTicketService.createTicket(user.getId(), deviceId, deviceName);
+        syncWebSocketHandler.sendToUser(user.getId(), "DEVICE_LOGIN_ATTEMPT", Map.of(
+                "ticketId", ticket.getTicketId(),
+                "deviceId", deviceId,
+                "deviceName", ticket.getTargetDeviceName(),
+                "attemptedAt", System.currentTimeMillis()
+        ));
+
+        log.info("[Single-Device Security] Intercepted login attempt for user '{}' from device '{}' ({}). Approval requested from primary device '{}'.",
+                user.getId(), deviceId, ticket.getTargetDeviceName(), user.getCurrentDeviceId());
+
+        return AuthResponse.builder()
+                .requiresApproval(true)
+                .loginTicketId(ticket.getTicketId())
+                .message("Login attempt detected from a new device. Approval requested from your active primary device.")
+                .build();
+    }
+
+    private void applyDeviceSession(UserEntity user, String deviceId, String deviceName) {
+        if (deviceId != null && !deviceId.isBlank()) {
+            user.setCurrentDeviceId(deviceId);
+            user.setCurrentDeviceName(deviceName != null && !deviceName.isBlank() ? deviceName : "Mobile App");
+        }
     }
 
     @Transactional(readOnly = true)
