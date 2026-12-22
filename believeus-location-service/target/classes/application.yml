@@ -9,8 +9,8 @@ spring:
     active: ${SPRING_PROFILES_ACTIVE:dev}
   servlet:
     multipart:
-      max-file-size: 25MB
-      max-request-size: 25MB
+      max-file-size: 10MB
+      max-request-size: 10MB
   mail:
     host: ${SPRING_MAIL_HOST:smtp.gmail.com}
     port: ${SPRING_MAIL_PORT:587}
@@ -96,6 +96,11 @@ spring:
 # Production Profile (PostgreSQL Database Multi-Couple Production Ready)
 # ==============================================================================
 ---
+server:
+  tomcat:
+    threads:
+      max: 30
+      min-spare: 5
 spring:
   config:
     activate:
@@ -105,6 +110,22 @@ spring:
     username: ${SPRING_DATASOURCE_USERNAME:postgres}
     password: ${SPRING_DATASOURCE_PASSWORD:postgres}
     driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 5
+      minimum-idle: 1
+      idle-timeout: 60000
+      max-lifetime: 240000
+      keepalive-time: 120000
+      connection-timeout: 15000
+      pool-name: BelieveUsHikari
+      data-source-properties:
+        prepareThreshold: ${PG_PREPARE_THRESHOLD:0}
+  mail:
+    properties:
+      mail:
+        smtp:
+          ssl:
+            trust: "${SPRING_MAIL_PROPERTIES_MAIL_SMTP_SSL_TRUST:${SPRING_MAIL_HOST:smtp.gmail.com}}"
   jpa:
     database-platform: org.hibernate.dialect.PostgreSQLDialect
     hibernate:
@@ -115,7 +136,6 @@ spring:
       hibernate:
         format_sql: false
         jdbc:
-          batch_size: 25
           fetch_size: 50
   data:
     redis:

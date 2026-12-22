@@ -170,13 +170,24 @@ public class LocationArrivalService {
 
             LocationArrivalLog saved = arrivalLogRepository.save(newArrival);
 
-            // Send instant FCM high-priority arrival notification
+            // Send instant FCM high-priority arrival notification after commit
             if (Boolean.TRUE.equals(matchedPlace.getNotifyArrival())) {
-                firebaseMessagingService.sendArrivalNotification(
-                        request.getPartnerName(),
-                        matchedPlace.getName(),
-                        now,
-                        request.getBatteryLevel()
+                final String partnerName = request.getPartnerName();
+                final String placeName = matchedPlace.getName();
+                final Integer batteryLevel = request.getBatteryLevel();
+                final String recipientToken = userRepository.findById(request.getPartnerId())
+                        .map(com.believeus.location.entity.UserEntity::getPartnerId)
+                        .flatMap(userRepository::findById)
+                        .map(com.believeus.location.entity.UserEntity::getFcmToken)
+                        .orElse(null);
+                PostCommitDispatcher.runAfterCommit(() ->
+                        firebaseMessagingService.sendArrivalNotification(
+                                recipientToken,
+                                partnerName,
+                                placeName,
+                                now,
+                                batteryLevel
+                        )
                 );
             }
 
@@ -258,31 +269,39 @@ public class LocationArrivalService {
         if (log != null) {
             com.believeus.location.model.dto.ArrivalLogResponse dto =
                     com.believeus.location.model.dto.ArrivalLogResponse.fromEntity(log);
-            syncWebSocketHandler.sendToUser(partnerId, "LOCATION_UPDATE", dto);
-            userRepository.findById(partnerId).ifPresent(user -> {
-                if (user.getPartnerId() != null) {
-                    syncWebSocketHandler.sendToUser(user.getPartnerId(), "LOCATION_UPDATE", dto);
-                }
-                String spaceId = log.getCoupleSpaceId() != null ? log.getCoupleSpaceId() : user.getCoupleSpaceId();
-                if (spaceId != null) {
-                    syncWebSocketHandler.broadcastToCoupleSpace(spaceId, "LOCATION_UPDATE", dto);
-                }
-            });
+            String spaceId = log.getCoupleSpaceId();
+            if (spaceId == null || spaceId.isBlank()) {
+                spaceId = userRepository.findById(partnerId)
+                        .map(com.believeus.location.entity.UserEntity::getCoupleSpaceId)
+                        .orElse(null);
+            }
+            if (spaceId != null && !spaceId.isBlank()) {
+                syncWebSocketHandler.broadcastToCoupleTopic(spaceId, "location", "LOCATION_UPDATE", dto);
+            } else {
+                syncWebSocketHandler.sendToUser(partnerId, "LOCATION_UPDATE", dto);
+            }
         }
         return log;
     }
 
     @Transactional(readOnly = true)
     public List<LocationArrivalLog> getTodayArrivalLogs(String userId) {
-        return arrivalLogRepository.findByUserIdOrderByArrivedAtDesc(userId);
+        LocalDateTime startOfDay = java.time.LocalDate.now().atStartOfDay();
+        LocalDateTime endOfDay = startOfDay.plusDays(1).minusNanos(1);
+        return arrivalLogRepository.findTop50ByUserIdAndArrivedAtBetweenOrderByArrivedAtDesc(
+                userId, startOfDay, endOfDay);
     }
 
     @Transactional(readOnly = true)
     public List<LocationArrivalLog> getTodayArrivalLogs(String coupleSpaceId, String userId) {
+        LocalDateTime startOfDay = java.time.LocalDate.now().atStartOfDay();
+        LocalDateTime endOfDay = startOfDay.plusDays(1).minusNanos(1);
         if (coupleSpaceId != null) {
-            return arrivalLogRepository.findByCoupleSpaceIdAndUserIdOrderByArrivedAtDesc(coupleSpaceId, userId);
+            return arrivalLogRepository.findTop50ByCoupleSpaceIdAndUserIdAndArrivedAtBetweenOrderByArrivedAtDesc(
+                    coupleSpaceId, userId, startOfDay, endOfDay);
         }
-        return arrivalLogRepository.findByUserIdOrderByArrivedAtDesc(userId);
+        return arrivalLogRepository.findTop50ByUserIdAndArrivedAtBetweenOrderByArrivedAtDesc(
+                userId, startOfDay, endOfDay);
     }
 
     @Transactional(readOnly = true)
@@ -318,12 +337,26 @@ public class LocationArrivalService {
     }
 
     public boolean sendSafetyNudge(SendSafetyNudgeRequest request) {
-        syncWebSocketHandler.sendToUser(request.getPartnerName(), "SAFETY_NUDGE", Map.of(
+        String recipientToken = null;
+        String partnerId = null;
+        if (request.getSenderId() != null && !request.getSenderId().isBlank()) {
+            partnerId = userRepository.findById(request.getSenderId())
+                    .map(com.believeus.location.entity.UserEntity::getPartnerId)
+                    .orElse(null);
+            if (partnerId != null) {
+                recipientToken = userRepository.findById(partnerId)
+                        .map(com.believeus.location.entity.UserEntity::getFcmToken)
+                        .orElse(null);
+            }
+        }
+        String wsTarget = partnerId != null ? partnerId : request.getPartnerName();
+        syncWebSocketHandler.sendToUser(wsTarget, "SAFETY_NUDGE", Map.of(
                 "title", "💌 Partner sent a safety heart",
                 "message", "Have you reached safely, my love?",
                 "partnerName", request.getPartnerName()
         ));
         return firebaseMessagingService.sendSafetyNudgeNotification(
+                recipientToken,
                 request.getPartnerName(),
                 request.getPartnerName()
         );

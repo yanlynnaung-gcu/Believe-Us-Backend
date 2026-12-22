@@ -125,8 +125,13 @@ public class EmergencyAlertService {
         // 5. Broadcast to isolated couple emergency topic: /topic/couple.{coupleSpaceId}.emergency
         syncWebSocketHandler.broadcastToCoupleTopic(coupleSpaceId, "emergency", "EMERGENCY_ALERT", payload);
 
-        // 6. Send High-Priority FCM Push Notification to partner
-        firebaseMessagingService.sendEmergencySOSNotification(senderName, lat, lng, message, partnerName);
+        // 6. Send High-Priority FCM Push Notification to partner after transaction commits
+        String resolvedPartnerToken = partnerId != null
+                ? userRepository.findById(partnerId).map(UserEntity::getFcmToken).orElse(null)
+                : null;
+        PostCommitDispatcher.runAfterCommit(() ->
+                firebaseMessagingService.sendEmergencySOSNotification(
+                        resolvedPartnerToken, senderName, lat, lng, message, resolvedPartnerName));
 
         log.warn("[EMERGENCY SOS TRIGGERED] Alert: {}, Space: {}, Sender: {} ({}), Loc: ({}, {})",
                 alertId, coupleSpaceId, senderName, currentUserId, lat, lng);
@@ -137,7 +142,7 @@ public class EmergencyAlertService {
     @Transactional(readOnly = true)
     public List<EmergencySOSResponse> getUnacknowledgedAlerts(String coupleSpaceId) {
         return emergencyAlertRepository
-                .findByCoupleSpaceIdAndAcknowledgedFalseOrderByTimestampDesc(coupleSpaceId)
+                .findTop50ByCoupleSpaceIdAndAcknowledgedFalseOrderByTimestampDesc(coupleSpaceId)
                 .stream()
                 .map(this::toResponse)
                 .toList();

@@ -18,7 +18,7 @@ import java.util.Map;
 @Slf4j
 public class JwtTokenService {
 
-    private final String secretKey;
+    private final SecretKeySpec signingKey;
     private final ObjectMapper objectMapper;
     private final long expirationSeconds;
 
@@ -26,7 +26,7 @@ public class JwtTokenService {
             @Value("${believeus.jwt.secret:believeus_sacred_couple_jwt_secret_key_2026_super_secure_multi_couple_prod}") String secretKey,
             @Value("${believeus.jwt.expiration-seconds:31536000}") long expirationSeconds,
             ObjectMapper objectMapper) {
-        this.secretKey = secretKey;
+        this.signingKey = new SecretKeySpec(secretKey.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
         this.expirationSeconds = expirationSeconds;
         this.objectMapper = objectMapper;
     }
@@ -57,7 +57,7 @@ public class JwtTokenService {
             String encodedHeader = base64UrlEncode(objectMapper.writeValueAsBytes(header));
             String encodedPayload = base64UrlEncode(objectMapper.writeValueAsBytes(claims));
             String dataToSign = encodedHeader + "." + encodedPayload;
-            String signature = sign(dataToSign, secretKey);
+            String signature = sign(dataToSign);
 
             return dataToSign + "." + signature;
         } catch (Exception e) {
@@ -80,7 +80,7 @@ public class JwtTokenService {
             }
 
             // Verify HMAC signature
-            String expectedSig = sign(parts[0] + "." + parts[1], secretKey);
+            String expectedSig = sign(parts[0] + "." + parts[1]);
             if (!MessageDigest.isEqual(parts[2].getBytes(StandardCharsets.UTF_8), expectedSig.getBytes(StandardCharsets.UTF_8))) {
                 log.warn("Invalid JWT signature");
                 return null;
@@ -132,10 +132,9 @@ public class JwtTokenService {
         return extractAllClaims(token) != null;
     }
 
-    private String sign(String data, String key) throws Exception {
+    private String sign(String data) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA256");
-        SecretKeySpec secretKeySpec = new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
-        mac.init(secretKeySpec);
+        mac.init(signingKey);
         byte[] rawHmac = mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
         return base64UrlEncode(rawHmac);
     }

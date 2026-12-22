@@ -12,7 +12,9 @@ import java.time.LocalDateTime;
         indexes = {
                 @Index(name = "idx_arrival_couple_space", columnList = "couple_space_id"),
                 @Index(name = "idx_arrival_user_time", columnList = "userId, arrivedAt"),
-                @Index(name = "idx_arrival_space_user", columnList = "couple_space_id, userId")
+                @Index(name = "idx_arrival_space_user", columnList = "couple_space_id, userId"),
+                @Index(name = "idx_arrival_space_user_updated", columnList = "couple_space_id, userId, lastUpdatedAt"),
+                @Index(name = "idx_arrival_space_user_departed", columnList = "couple_space_id, userId, departedAt, arrivedAt")
         }
 )
 @Getter

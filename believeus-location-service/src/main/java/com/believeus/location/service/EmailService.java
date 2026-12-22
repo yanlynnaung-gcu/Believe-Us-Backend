@@ -14,6 +14,7 @@ import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -46,6 +47,7 @@ public class EmailService {
     private final JavaMailSender javaMailSender;
     private final ObjectMapper objectMapper;
     private final Environment environment;
+    private final TransactionTemplate transactionTemplate;
     private final HttpClient httpClient;
 
     @Value("${spring.mail.username:}")
@@ -86,66 +88,70 @@ public class EmailService {
             EmailOtpAttemptService emailOtpAttemptService,
             @Autowired(required = false) JavaMailSender javaMailSender,
             ObjectMapper objectMapper,
-            Environment environment
+            Environment environment,
+            TransactionTemplate transactionTemplate
     ) {
         this.emailOtpRepository = emailOtpRepository;
         this.emailOtpAttemptService = emailOtpAttemptService;
         this.javaMailSender = javaMailSender;
         this.objectMapper = objectMapper;
         this.environment = environment;
+        this.transactionTemplate = transactionTemplate;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
     }
 
-    @Transactional
     public String generateAndSendOtp(String email) {
         return generateAndSendOtp(email, OtpPurpose.LOGIN);
     }
 
-    @Transactional
     public String generateAndSendOtp(String email, OtpPurpose purpose) {
         String normalizedEmail = email.trim().toLowerCase();
-        LocalDateTime now = LocalDateTime.now();
-
-        // Enforce resend cooldown only for an active, unverified OTP
-        emailOtpRepository.findTopByEmailIgnoreCaseAndVerifiedFalseOrderByCreatedAtDesc(normalizedEmail)
-                .ifPresent(existing -> {
-                    if (existing.getExpiresAt().isAfter(now) && resendCooldownSeconds > 0) {
-                        long elapsedSeconds = ChronoUnit.SECONDS.between(existing.getCreatedAt(), now);
-                        long remaining = resendCooldownSeconds - elapsedSeconds;
-                        if (remaining > 0) {
-                            throw new IllegalStateException(
-                                    "Please wait " + remaining + "s before requesting a new verification code."
-                            );
-                        }
-                    }
-                });
-
-        // Invalidate previous unverified OTPs for this email and prune expired OTPs
-        List<EmailOtpEntity> activeUnverified = emailOtpRepository.findByEmailIgnoreCaseAndVerifiedFalse(normalizedEmail);
-        if (!activeUnverified.isEmpty()) {
-            activeUnverified.forEach(old -> old.setVerified(true));
-            emailOtpRepository.saveAll(activeUnverified);
-        }
-        emailOtpRepository.deleteByExpiresAtBefore(now.minusHours(1));
-
-        String otpCode = String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
         long ttlSeconds = Math.max(60, otpExpirationSeconds);
-        LocalDateTime expiresAt = now.plusSeconds(ttlSeconds);
 
-        EmailOtpEntity otpEntity = EmailOtpEntity.builder()
-                .email(normalizedEmail)
-                .otpCode(otpCode)
-                .expiresAt(expiresAt)
-                .verified(false)
-                .attemptCount(0)
-                .purpose(purpose.name())
-                .createdAt(now)
-                .build();
+        // Persist OTP inside a short transaction so HikariCP connection is released before SMTP/HTTP I/O
+        String otpCode = transactionTemplate.execute(status -> {
+            LocalDateTime now = LocalDateTime.now();
 
-        emailOtpRepository.save(otpEntity);
+            emailOtpRepository.findTopByEmailIgnoreCaseAndVerifiedFalseOrderByCreatedAtDesc(normalizedEmail)
+                    .ifPresent(existing -> {
+                        if (existing.getExpiresAt().isAfter(now) && resendCooldownSeconds > 0) {
+                            long elapsedSeconds = ChronoUnit.SECONDS.between(existing.getCreatedAt(), now);
+                            long remaining = resendCooldownSeconds - elapsedSeconds;
+                            if (remaining > 0) {
+                                throw new IllegalStateException(
+                                        "Please wait " + remaining + "s before requesting a new verification code."
+                                );
+                            }
+                        }
+                    });
 
+            List<EmailOtpEntity> activeUnverified = emailOtpRepository.findByEmailIgnoreCaseAndVerifiedFalse(normalizedEmail);
+            if (!activeUnverified.isEmpty()) {
+                activeUnverified.forEach(old -> old.setVerified(true));
+                emailOtpRepository.saveAll(activeUnverified);
+            }
+            emailOtpRepository.deleteByExpiresAtBefore(now.minusHours(1));
+
+            String generated = String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
+            LocalDateTime expiresAt = now.plusSeconds(ttlSeconds);
+
+            EmailOtpEntity otpEntity = EmailOtpEntity.builder()
+                    .email(normalizedEmail)
+                    .otpCode(generated)
+                    .expiresAt(expiresAt)
+                    .verified(false)
+                    .attemptCount(0)
+                    .purpose(purpose.name())
+                    .createdAt(now)
+                    .build();
+
+            emailOtpRepository.save(otpEntity);
+            return generated;
+        });
+
+        // External email dispatch runs outside any DB transaction
         dispatchOtpEmail(normalizedEmail, otpCode, purpose, ttlSeconds);
 
         return otpCode;

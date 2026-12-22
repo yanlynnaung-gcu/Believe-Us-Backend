@@ -8,6 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.*;
+import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
 import java.io.IOException;
@@ -18,12 +19,22 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 public class SyncWebSocketHandler extends TextWebSocketHandler {
 
+    private static final int SEND_TIME_LIMIT_MS = 5_000;
+    private static final int SEND_BUFFER_SIZE_LIMIT_BYTES = 64 * 1024;
+    private static final int MAX_TOPICS_PER_SESSION = 16;
+    private static final long LOCATION_PERSIST_MIN_INTERVAL_MS = 30_000L;
+    private static final double LOCATION_PERSIST_MIN_DISTANCE_METERS = 25.0;
+
+    private record LocationPersistSnapshot(double lat, double lng, long savedAtMs) {}
+
+    private final Map<String, LocationPersistSnapshot> lastPersistedLocations = new ConcurrentHashMap<>();
+
     private final ObjectMapper objectMapper;
     private final CoupleEventPublisher coupleEventPublisher;
     private final EmergencyAlertService emergencyAlertService;
     private final UserRepository userRepository;
 
-    // session.getId() -> WebSocketSession
+    // session.getId() -> decorated WebSocketSession
     private final Map<String, WebSocketSession> activeSessions = new ConcurrentHashMap<>();
 
     // userId -> session.getId()
@@ -34,6 +45,9 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
 
     // session.getId() -> coupleSpaceId
     private final Map<String, String> sessionSpaceMap = new ConcurrentHashMap<>();
+
+    // coupleSpaceId -> Set<sessionId> (secondary index to avoid O(N) scans)
+    private final Map<String, Set<String>> spaceSessionsMap = new ConcurrentHashMap<>();
 
     // session.getId() -> Set of subscribed topic strings (e.g., "/topic/couple.{id}.*")
     private final Map<String, Set<String>> sessionTopicsMap = new ConcurrentHashMap<>();
@@ -51,23 +65,27 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
 
     @Override
     public void afterConnectionEstablished(WebSocketSession session) {
-        activeSessions.put(session.getId(), session);
-        sessionTopicsMap.put(session.getId(), ConcurrentHashMap.newKeySet());
+        WebSocketSession safeSession = session instanceof ConcurrentWebSocketSessionDecorator
+                ? session
+                : new ConcurrentWebSocketSessionDecorator(session, SEND_TIME_LIMIT_MS, SEND_BUFFER_SIZE_LIMIT_BYTES);
 
-        Map<String, Object> attrs = safeAttributes(session);
+        activeSessions.put(safeSession.getId(), safeSession);
+        sessionTopicsMap.put(safeSession.getId(), ConcurrentHashMap.newKeySet());
+
+        Map<String, Object> attrs = safeAttributes(safeSession);
         if (Boolean.TRUE.equals(attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_AUTHENTICATED))) {
             String verifiedUserId = (String) attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_USER_ID);
             String verifiedSpaceId = (String) attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_COUPLE_SPACE_ID);
             if (verifiedUserId != null && !verifiedUserId.isBlank()) {
-                userSessionMap.put(verifiedUserId, session.getId());
-                sessionUserMap.put(session.getId(), verifiedUserId);
+                userSessionMap.put(verifiedUserId, safeSession.getId());
+                sessionUserMap.put(safeSession.getId(), verifiedUserId);
             }
             if (verifiedSpaceId != null && !verifiedSpaceId.isBlank()) {
-                registerSpaceTopics(session.getId(), verifiedSpaceId);
+                registerSpaceTopics(safeSession.getId(), verifiedSpaceId);
             }
         }
 
-        log.info("[WS Connected] Session ID: {}, Remote: {}", session.getId(), session.getRemoteAddress());
+        log.info("[WS Connected] Session ID: {}, Remote: {}", safeSession.getId(), safeSession.getRemoteAddress());
     }
 
     @Override
@@ -78,8 +96,10 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
             Map<String, Object> json = objectMapper.readValue(payload, Map.class);
             String action = (String) json.get("action");
 
+            WebSocketSession targetSession = activeSessions.getOrDefault(session.getId(), session);
+
             if ("SUBSCRIBE".equalsIgnoreCase(action) || "SUBSCRIBE_TOPIC".equalsIgnoreCase(action)) {
-                handleSubscribe(session, json);
+                handleSubscribe(targetSession, json);
             } else if ("UNSUBSCRIBE_TOPIC".equalsIgnoreCase(action)) {
                 String topicToUnsub = (String) json.get("topic");
                 Set<String> topics = sessionTopicsMap.get(session.getId());
@@ -87,9 +107,9 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
                     topics.remove(topicToUnsub.trim());
                 }
             } else if ("EVENT".equalsIgnoreCase(action)) {
-                handleIncomingEvent(session, json);
+                handleIncomingEvent(targetSession, json);
             } else if ("PING".equalsIgnoreCase(action)) {
-                sendJson(session, Map.of("event", "PONG", "timestamp", System.currentTimeMillis()));
+                sendJson(targetSession, Map.of("event", "PONG", "timestamp", System.currentTimeMillis()));
             }
         } catch (Exception e) {
             log.error("[WS Handle Error] {}", e.getMessage(), e);
@@ -136,17 +156,27 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
             log.info("[WS Subscribed Dynamic Space Room] Session '{}' subscribed to: /topic/couple.{}.*", session.getId(), effectiveSpaceId);
         }
 
-        if (explicitTopic != null && !explicitTopic.isBlank() && isTopicAuthorized(explicitTopic.trim(), isAuthenticated, verifiedSpaceId)) {
-            topics.add(explicitTopic.trim());
-            log.info("[WS Explicit Topic Subscribed] Session '{}' subscribed to: '{}'", session.getId(), explicitTopic);
+        if (explicitTopic != null && !explicitTopic.isBlank()) {
+            String trimmed = explicitTopic.trim();
+            if (topics.size() < MAX_TOPICS_PER_SESSION && isTopicAuthorized(trimmed, isAuthenticated, verifiedSpaceId)) {
+                topics.add(trimmed);
+                log.info("[WS Explicit Topic Subscribed] Session '{}' subscribed to: '{}'", session.getId(), trimmed);
+            }
         }
 
         @SuppressWarnings("unchecked")
         List<String> explicitTopicsList = (List<String>) json.get("topics");
         if (explicitTopicsList != null) {
             for (String t : explicitTopicsList) {
-                if (t != null && !t.isBlank() && isTopicAuthorized(t.trim(), isAuthenticated, verifiedSpaceId)) {
-                    topics.add(t.trim());
+                if (topics.size() >= MAX_TOPICS_PER_SESSION) {
+                    log.warn("[WS Topic Cap] Session '{}' reached max {} topics", session.getId(), MAX_TOPICS_PER_SESSION);
+                    break;
+                }
+                if (t != null && !t.isBlank()) {
+                    String trimmed = t.trim();
+                    if (isTopicAuthorized(trimmed, isAuthenticated, verifiedSpaceId)) {
+                        topics.add(trimmed);
+                    }
                 }
             }
         }
@@ -243,16 +273,18 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
                 Double lat = toNullableDouble(data.get("latitude"));
                 Double lng = toNullableDouble(data.get("longitude"));
                 if (effectiveUserId != null && !effectiveUserId.isBlank() && lat != null && lng != null) {
-                    userRepository.findById(effectiveUserId).ifPresent(user -> {
-                        user.setLastLatitude(lat);
-                        user.setLastLongitude(lng);
+                    if (shouldPersistLocation(effectiveUserId, lat, lng)) {
                         Integer battery = toNullableInt(data.get("batteryLevel"));
-                        if (battery != null) {
-                            user.setBatteryLevel(battery);
-                        }
-                        user.setIsOnline(true);
-                        userRepository.save(user);
-                    });
+                        userRepository.findById(effectiveUserId).ifPresent(user -> {
+                            user.setLastLatitude(lat);
+                            user.setLastLongitude(lng);
+                            if (battery != null) {
+                                user.setBatteryLevel(battery);
+                            }
+                            user.setIsOnline(true);
+                            userRepository.save(user);
+                        });
+                    }
                 }
                 if (effectiveUserId != null) {
                     data.put("senderId", effectiveUserId);
@@ -271,8 +303,36 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
         }
     }
 
+    private boolean shouldPersistLocation(String userId, double lat, double lng) {
+        long now = System.currentTimeMillis();
+        LocationPersistSnapshot prev = lastPersistedLocations.get(userId);
+        if (prev != null) {
+            long elapsed = now - prev.savedAtMs();
+            double distance = haversineMeters(prev.lat(), prev.lng(), lat, lng);
+            if (elapsed < LOCATION_PERSIST_MIN_INTERVAL_MS && distance < LOCATION_PERSIST_MIN_DISTANCE_METERS) {
+                return false;
+            }
+        }
+        lastPersistedLocations.put(userId, new LocationPersistSnapshot(lat, lng, now));
+        return true;
+    }
+
+    private double haversineMeters(double lat1, double lon1, double lat2, double lon2) {
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLon = Math.toRadians(lon2 - lon1);
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        return 6_371_000.0 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
     private void registerSpaceTopics(String sessionId, String spaceId) {
-        sessionSpaceMap.put(sessionId, spaceId);
+        String previousSpace = sessionSpaceMap.put(sessionId, spaceId);
+        if (previousSpace != null && !previousSpace.equals(spaceId)) {
+            removeSessionFromSpaceIndex(sessionId, previousSpace);
+        }
+        spaceSessionsMap.computeIfAbsent(spaceId, k -> ConcurrentHashMap.newKeySet()).add(sessionId);
+
         Set<String> topics = sessionTopicsMap.computeIfAbsent(sessionId, k -> ConcurrentHashMap.newKeySet());
         topics.add("/topic/couple." + spaceId + ".*");
         topics.add("/topic/couple." + spaceId + ".chat");
@@ -283,15 +343,27 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
         topics.add("/topic/couple." + spaceId + ".emergency");
     }
 
+    private void removeSessionFromSpaceIndex(String sessionId, String spaceId) {
+        if (spaceId == null) return;
+        spaceSessionsMap.computeIfPresent(spaceId, (key, sessions) -> {
+            sessions.remove(sessionId);
+            return sessions.isEmpty() ? null : sessions;
+        });
+    }
+
     private boolean isTopicAuthorized(String topic, boolean isAuthenticated, String verifiedSpaceId) {
-        if (!isAuthenticated) {
-            return true;
+        if (topic == null || topic.length() > 128) {
+            return false;
         }
         if (topic.startsWith("/topic/couple.")) {
+            if (!isAuthenticated) {
+                return true;
+            }
             return verifiedSpaceId != null && !verifiedSpaceId.isBlank()
                     && topic.startsWith("/topic/couple." + verifiedSpaceId + ".");
         }
-        return true;
+        // Restrict non-couple topics so arbitrary unbounded topics cannot be registered
+        return false;
     }
 
     private String extractSubTopic(String topic, String spaceId) {
@@ -346,14 +418,33 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
     }
 
     @Override
+    public void handleTransportError(WebSocketSession session, Throwable exception) {
+        log.warn("[WS Transport Error] Session ID: {}, Error: {}", session.getId(),
+                exception != null ? exception.getMessage() : "unknown");
+        cleanupSession(session.getId());
+        try {
+            if (session.isOpen()) {
+                session.close(CloseStatus.SERVER_ERROR);
+            }
+        } catch (IOException ignored) {}
+    }
+
+    @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
-        String sid = session.getId();
+        cleanupSession(session.getId());
+    }
+
+    private void cleanupSession(String sid) {
         activeSessions.remove(sid);
         String userId = sessionUserMap.remove(sid);
         if (userId != null) {
-            userSessionMap.remove(userId);
+            // Atomic two-argument removal prevents a closing old socket from wiping a reconnected session
+            if (userSessionMap.remove(userId, sid)) {
+                lastPersistedLocations.remove(userId);
+            }
         }
-        sessionSpaceMap.remove(sid);
+        String spaceId = sessionSpaceMap.remove(sid);
+        removeSessionFromSpaceIndex(sid, spaceId);
         sessionTopicsMap.remove(sid);
         log.info("[WS Disconnected] Session ID: {}, User: {}", sid, userId);
     }
@@ -361,7 +452,6 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
     /**
      * Broadcasts an event to an isolated dynamic couple topic:
      * e.g. /topic/couple.{coupleSpaceId}.{subTopic}
-     * Delivers to local sessions and coordinates cross-server via Redis Pub/Sub if multi-instance is enabled.
      */
     public void broadcastToCoupleTopic(String coupleSpaceId, String subTopic, String eventType, Object payload) {
         if (coupleSpaceId == null || coupleSpaceId.isBlank()) return;
@@ -392,33 +482,46 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
     }
 
     /**
-     * Delivers an envelope to local connected sessions whose subscribed topics match the topic.
-     * Invoked for local events as well as inbound events ingested from Redis Pub/Sub.
+     * Delivers an envelope to local connected sessions in the target couple space,
+     * serializing the JSON payload exactly once per broadcast.
      */
     public void broadcastToLocalSubscribers(String topic, Map<String, Object> envelope) {
         if (topic == null || envelope == null) return;
         String coupleSpaceId = (String) envelope.get("coupleSpaceId");
+        if (coupleSpaceId == null || coupleSpaceId.isBlank()) return;
 
-        sessionTopicsMap.forEach((sid, subscribedTopics) -> {
-            boolean matches = matchesTopic(topic, coupleSpaceId, sid, subscribedTopics);
-            if (matches) {
+        Set<String> targetSessions = spaceSessionsMap.get(coupleSpaceId);
+        if (targetSessions == null || targetSessions.isEmpty()) {
+            return;
+        }
+
+        String serialized;
+        try {
+            serialized = objectMapper.writeValueAsString(envelope);
+        } catch (IOException e) {
+            log.warn("[WS Serialize Failure] Topic: {}, Error: {}", topic, e.getMessage());
+            return;
+        }
+
+        TextMessage textMessage = new TextMessage(serialized);
+        for (String sid : targetSessions) {
+            Set<String> subscribedTopics = sessionTopicsMap.get(sid);
+            if (matchesTopic(topic, coupleSpaceId, sid, subscribedTopics)) {
                 WebSocketSession session = activeSessions.get(sid);
                 if (session != null && session.isOpen()) {
-                    sendJson(session, envelope);
+                    sendTextMessage(session, textMessage);
                 }
             }
-        });
+        }
     }
 
     private boolean matchesTopic(String publishTopic, String coupleSpaceId, String sid, Set<String> subscribedTopics) {
         if (coupleSpaceId != null && coupleSpaceId.equals(sessionSpaceMap.get(sid))) {
             return true;
         }
-
         if (subscribedTopics == null || subscribedTopics.isEmpty()) {
             return false;
         }
-
         for (String pattern : subscribedTopics) {
             if (pattern.equals(publishTopic)) {
                 return true;
@@ -471,14 +574,25 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
         }
     }
 
-    private synchronized void sendJson(WebSocketSession session, Map<String, Object> payload) {
+    private void sendJson(WebSocketSession session, Map<String, Object> payload) {
         try {
             if (session.isOpen()) {
                 String text = objectMapper.writeValueAsString(payload);
-                session.sendMessage(new TextMessage(text));
+                sendTextMessage(session, new TextMessage(text));
             }
         } catch (IOException e) {
             log.warn("[WS Send Failure] Session: {}, Error: {}", session.getId(), e.getMessage());
+        }
+    }
+
+    private void sendTextMessage(WebSocketSession session, TextMessage message) {
+        try {
+            if (session.isOpen()) {
+                session.sendMessage(message);
+            }
+        } catch (Exception e) {
+            log.warn("[WS Send Failure] Session: {}, Error: {}", session.getId(), e.getMessage());
+            cleanupSession(session.getId());
         }
     }
 }

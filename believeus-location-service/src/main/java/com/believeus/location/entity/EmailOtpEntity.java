@@ -6,7 +6,13 @@ import lombok.*;
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "email_otps")
+@Table(
+        name = "email_otps",
+        indexes = {
+                @Index(name = "idx_email_otp_email_verified_created", columnList = "email, verified, createdAt"),
+                @Index(name = "idx_email_otp_expires_at", columnList = "expiresAt")
+        }
+)
 @Getter
 @Setter
 @NoArgsConstructor

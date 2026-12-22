@@ -3,6 +3,7 @@ package com.believeus.location.controller;
 import com.believeus.location.model.dto.ChatMessageDto;
 import com.believeus.location.security.SecurityContextUtil;
 import com.believeus.location.service.ChatService;
+import com.believeus.location.service.UploadStorageHelper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
@@ -10,12 +11,9 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -46,23 +44,10 @@ public class ChatController {
             throw new IllegalArgumentException("Cannot upload empty voice memo.");
         }
 
-        File dir = new File(AUDIO_DIR);
-        if (!dir.exists()) {
-            dir.mkdirs();
-        }
-
-        String originalFilename = file.getOriginalFilename();
-        String ext = "m4a";
-        if (originalFilename != null && originalFilename.contains(".")) {
-            ext = originalFilename.substring(originalFilename.lastIndexOf(".") + 1).toLowerCase();
-        }
-
-        String filename = "voice_" + UUID.randomUUID().toString().substring(0, 8) + "_" + System.currentTimeMillis() + "." + ext;
-        Path targetPath = Paths.get(AUDIO_DIR, filename);
-
-        Files.copy(file.getInputStream(), targetPath, StandardCopyOption.REPLACE_EXISTING);
-
-        String relativeUrl = "/uploads/audio/" + filename;
+        String prefix = "voice_" + UUID.randomUUID().toString().substring(0, 8);
+        String relativeUrl = UploadStorageHelper.saveValidatedAudio(
+                file, Paths.get(AUDIO_DIR), prefix, "/uploads/audio");
+        String filename = Path.of(relativeUrl).getFileName().toString();
         log.info("Saved voice audio file: {}", relativeUrl);
 
         return ResponseEntity.ok(Map.of(
@@ -73,11 +58,15 @@ public class ChatController {
     }
 
     @GetMapping("/messages/{coupleSpaceId}")
-    public ResponseEntity<List<ChatMessageDto>> getMessages(@PathVariable String coupleSpaceId) {
+    public ResponseEntity<List<ChatMessageDto>> getMessages(
+            @PathVariable String coupleSpaceId,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size
+    ) {
         String tokenSpaceId = SecurityContextUtil.getCurrentCoupleSpaceId();
         String effectiveSpaceId = tokenSpaceId != null ? tokenSpaceId : coupleSpaceId;
         SecurityContextUtil.validateCoupleSpaceAccess(coupleSpaceId);
-        return ResponseEntity.ok(chatService.getMessages(effectiveSpaceId));
+        return ResponseEntity.ok(chatService.getMessages(effectiveSpaceId, page, size));
     }
 
     @PostMapping("/messages")

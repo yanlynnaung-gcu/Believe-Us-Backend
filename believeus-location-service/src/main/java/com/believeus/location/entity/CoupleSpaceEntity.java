@@ -6,7 +6,15 @@ import lombok.*;
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "couple_spaces")
+@Table(
+        name = "couple_spaces",
+        indexes = {
+                @Index(name = "idx_couple_user1", columnList = "user1Id"),
+                @Index(name = "idx_couple_user2", columnList = "user2Id"),
+                @Index(name = "idx_couple_invite_code", columnList = "inviteCode"),
+                @Index(name = "idx_couple_active_users", columnList = "isActive, user1Id, user2Id")
+        }
+)
 @Getter
 @Setter
 @NoArgsConstructor

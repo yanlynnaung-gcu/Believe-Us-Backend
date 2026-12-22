@@ -6,7 +6,12 @@ import lombok.*;
 import java.time.Instant;
 
 @Entity
-@Table(name = "user_invite_codes")
+@Table(
+        name = "user_invite_codes",
+        indexes = {
+                @Index(name = "idx_invite_user_used_expires", columnList = "userId, isUsed, expiresAt")
+        }
+)
 @Getter
 @Setter
 @NoArgsConstructor

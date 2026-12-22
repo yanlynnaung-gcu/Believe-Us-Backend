@@ -3,9 +3,11 @@ package com.believeus.location.service;
 import com.believeus.location.model.LoginTicket;
 import com.believeus.location.model.dto.UserProfileDto;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -15,11 +17,13 @@ import java.util.concurrent.ConcurrentHashMap;
 public class LoginTicketService {
 
     private static final int TICKET_VALIDITY_SECONDS = 120; // 2 minutes
+    private static final int MAX_TICKETS = 500;
 
     private final Map<String, LoginTicket> ticketStore = new ConcurrentHashMap<>();
 
     public LoginTicket createTicket(String userId, String targetDeviceId, String targetDeviceName) {
         cleanExpiredTickets();
+        enforceSizeCap();
 
         String ticketId = "tkt_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         LocalDateTime now = LocalDateTime.now();
@@ -70,8 +74,38 @@ public class LoginTicketService {
         return true;
     }
 
-    private void cleanExpiredTickets() {
-        LocalDateTime cutoff = LocalDateTime.now().minusMinutes(5);
-        ticketStore.entrySet().removeIf(entry -> entry.getValue().getCreatedAt().isBefore(cutoff));
+    @Scheduled(fixedDelay = 60_000L)
+    public void cleanExpiredTickets() {
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime cutoff = now.minusMinutes(5);
+        ticketStore.entrySet().removeIf(entry -> {
+            LoginTicket t = entry.getValue();
+            if (t == null || t.getCreatedAt() == null) {
+                return true;
+            }
+            if (t.getCreatedAt().isBefore(cutoff)) {
+                return true;
+            }
+            // Drop expired/rejected tickets after a brief poll grace window (1 minute)
+            if ((t.getStatus() == LoginTicket.TicketStatus.EXPIRED
+                    || t.getStatus() == LoginTicket.TicketStatus.REJECTED)
+                    && t.getCreatedAt().isBefore(now.minusSeconds(TICKET_VALIDITY_SECONDS + 60))) {
+                return true;
+            }
+            return false;
+        });
+    }
+
+    private void enforceSizeCap() {
+        if (ticketStore.size() < MAX_TICKETS) {
+            return;
+        }
+        int toRemove = ticketStore.size() - MAX_TICKETS + 1;
+        ticketStore.entrySet().stream()
+                .sorted(Comparator.comparing(e -> e.getValue().getCreatedAt()))
+                .limit(toRemove)
+                .map(Map.Entry::getKey)
+                .toList()
+                .forEach(ticketStore::remove);
     }
 }

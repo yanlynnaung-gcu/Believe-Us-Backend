@@ -28,6 +28,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private final JwtTokenService jwtTokenService;
     private final UserRepository userRepository;
 
+    private static final long UNPAIRED_CACHE_TTL_MS = 15_000L;
+    private static final int MAX_UNPAIRED_CACHE_SIZE = 500;
+    private final java.util.Map<String, Long> recentlyUnpairedUsers = new java.util.concurrent.ConcurrentHashMap<>();
+
     @Override
     protected void doFilterInternal(
             HttpServletRequest request,
@@ -46,12 +50,25 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                     String coupleSpaceId = (String) claims.get("coupleSpaceId");
 
                     // Fallback: If token was issued before pairing, lazily sync coupleSpaceId from DB
+                    // with a short negative cache so unpaired users don't hit the DB on every request.
                     if ((coupleSpaceId == null || coupleSpaceId.isBlank()) && userId != null) {
-                        Optional<UserEntity> userOpt = userRepository.findById(userId);
-                        if (userOpt.isPresent()) {
-                            coupleSpaceId = userOpt.get().getCoupleSpaceId();
-                            if (role == null) {
-                                role = userOpt.get().getRole();
+                        long now = System.currentTimeMillis();
+                        Long cachedUntil = recentlyUnpairedUsers.get(userId);
+                        if (cachedUntil == null || cachedUntil < now) {
+                            Optional<UserEntity> userOpt = userRepository.findById(userId);
+                            if (userOpt.isPresent()) {
+                                coupleSpaceId = userOpt.get().getCoupleSpaceId();
+                                if (role == null) {
+                                    role = userOpt.get().getRole();
+                                }
+                            }
+                            if (coupleSpaceId == null || coupleSpaceId.isBlank()) {
+                                if (recentlyUnpairedUsers.size() >= MAX_UNPAIRED_CACHE_SIZE) {
+                                    recentlyUnpairedUsers.clear();
+                                }
+                                recentlyUnpairedUsers.put(userId, now + UNPAIRED_CACHE_TTL_MS);
+                            } else {
+                                recentlyUnpairedUsers.remove(userId);
                             }
                         }
                     }

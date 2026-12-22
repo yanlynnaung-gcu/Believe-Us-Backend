@@ -5,6 +5,7 @@ import com.believeus.location.model.dto.UserProfileDto;
 import com.believeus.location.repository.UserRepository;
 import com.believeus.location.security.SecurityContextUtil;
 import com.believeus.location.service.AuthService;
+import com.believeus.location.service.UploadStorageHelper;
 import com.believeus.location.websocket.SyncWebSocketHandler;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -14,12 +15,9 @@ import org.springframework.security.access.AccessDeniedException;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.util.Map;
 
 @RestController
@@ -49,25 +47,13 @@ public class UserController {
         UserEntity user = userRepository.findById(userId)
                 .orElseThrow(() -> new IllegalArgumentException("User not found: " + userId));
 
-        File dir = new File(AVATARS_DIR);
-        if (!dir.exists()) {
-            dir.mkdirs();
-        }
-
-        String originalFilename = file.getOriginalFilename();
-        String ext = "jpg";
-        if (originalFilename != null && originalFilename.contains(".")) {
-            ext = originalFilename.substring(originalFilename.lastIndexOf(".") + 1).toLowerCase();
-        }
-
-        String filename = userId + "_" + System.currentTimeMillis() + "." + ext;
-        Path targetPath = Paths.get(AVATARS_DIR, filename);
-
-        Files.copy(file.getInputStream(), targetPath, StandardCopyOption.REPLACE_EXISTING);
-
-        String relativeUrl = "/uploads/avatars/" + filename;
+        Path baseDir = Paths.get(AVATARS_DIR);
+        String previousAvatarUrl = user.getAvatarUrl();
+        String relativeUrl = UploadStorageHelper.saveValidatedImage(
+                file, baseDir, userId, "/uploads/avatars");
         user.setAvatarUrl(relativeUrl);
         userRepository.save(user);
+        UploadStorageHelper.deletePreviousFile(previousAvatarUrl, "/uploads/avatars", baseDir);
 
         log.info("Saved avatar for user {}: {}", userId, relativeUrl);
 

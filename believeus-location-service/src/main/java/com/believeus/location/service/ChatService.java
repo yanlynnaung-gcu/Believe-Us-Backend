@@ -9,6 +9,7 @@ import com.believeus.location.websocket.SyncWebSocketHandler;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -22,6 +23,9 @@ import java.util.UUID;
 @Slf4j
 public class ChatService {
 
+    private static final int DEFAULT_PAGE_SIZE = 50;
+    private static final int MAX_PAGE_SIZE = 100;
+
     private final ChatMessageRepository chatMessageRepository;
     private final UserRepository userRepository;
     private final SyncWebSocketHandler syncWebSocketHandler;
@@ -30,7 +34,15 @@ public class ChatService {
 
     @Transactional(readOnly = true)
     public List<ChatMessageDto> getMessages(String coupleSpaceId) {
-        return chatMessageRepository.findByCoupleSpaceIdOrderByCreatedAtDesc(coupleSpaceId)
+        return getMessages(coupleSpaceId, 0, DEFAULT_PAGE_SIZE);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ChatMessageDto> getMessages(String coupleSpaceId, int page, int size) {
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(Math.max(1, size), MAX_PAGE_SIZE);
+        return chatMessageRepository
+                .findByCoupleSpaceIdOrderByCreatedAtDesc(coupleSpaceId, PageRequest.of(safePage, safeSize))
                 .stream()
                 .map(entity -> ChatMessageDto.fromEntity(entity, objectMapper))
                 .toList();
@@ -87,10 +99,9 @@ public class ChatService {
         ChatMessageEntity saved = chatMessageRepository.save(entity);
         ChatMessageDto result = ChatMessageDto.fromEntity(saved, objectMapper);
 
-        // Real-time broadcast to couple space over WebSocket!
-        syncWebSocketHandler.broadcastToCoupleSpace(dto.getCoupleSpaceId(), "CHAT_MESSAGE", result);
+        syncWebSocketHandler.broadcastToCoupleTopic(dto.getCoupleSpaceId(), "chat", "CHAT_MESSAGE", result);
 
-        // Calculate and broadcast recipient's unread message count
+        // Calculate and broadcast recipient's unread message count once to couple space
         long unreadCount = chatMessageRepository.countByCoupleSpaceIdAndReceiverIdAndIsReadFalse(
                 dto.getCoupleSpaceId(),
                 dto.getReceiverId()
@@ -100,8 +111,7 @@ public class ChatService {
                 "receiverId", dto.getReceiverId(),
                 "unreadCount", unreadCount
         );
-        syncWebSocketHandler.sendToUser(dto.getReceiverId(), "CHAT_UNREAD_COUNT", unreadPayload);
-        syncWebSocketHandler.broadcastToCoupleSpace(dto.getCoupleSpaceId(), "CHAT_UNREAD_COUNT", unreadPayload);
+        syncWebSocketHandler.broadcastToCoupleTopic(dto.getCoupleSpaceId(), "chat", "CHAT_UNREAD_COUNT", unreadPayload);
 
         // Send High-Priority FCM Push Notification to partner device
         String targetReceiverId = dto.getReceiverId();
@@ -111,17 +121,23 @@ public class ChatService {
                     .orElse(null);
         }
         if (targetReceiverId != null && !targetReceiverId.isBlank()) {
-            userRepository.findById(targetReceiverId).ifPresent(recipient -> {
-                String senderName = userRepository.findById(dto.getSenderId())
-                        .map(UserEntity::getDisplayName)
-                        .orElse("My Love");
-                firebaseMessagingService.sendChatMessageNotification(
-                        recipient,
-                        senderName,
-                        dto.getText(),
-                        dto.getType()
-                );
-            });
+            final String resolvedReceiverId = targetReceiverId;
+            final String senderId = dto.getSenderId();
+            final String msgText = dto.getText();
+            final String msgType = dto.getType();
+            PostCommitDispatcher.runAfterCommit(() ->
+                    userRepository.findById(resolvedReceiverId).ifPresent(recipient -> {
+                        String senderName = userRepository.findById(senderId)
+                                .map(UserEntity::getDisplayName)
+                                .orElse("My Love");
+                        firebaseMessagingService.sendChatMessageNotification(
+                                recipient,
+                                senderName,
+                                msgText,
+                                msgType
+                        );
+                    })
+            );
         }
 
         log.info("[Chat Broadcast] Type: '{}', Space: '{}', Sender: '{}', Unread: {}",
@@ -137,30 +153,22 @@ public class ChatService {
 
     @Transactional
     public long markMessagesAsRead(String coupleSpaceId, String receiverId) {
-        List<ChatMessageEntity> unreadList = chatMessageRepository
-                .findByCoupleSpaceIdAndReceiverIdAndIsReadFalse(coupleSpaceId, receiverId);
-        if (!unreadList.isEmpty()) {
-            for (ChatMessageEntity msg : unreadList) {
-                msg.setIsRead(true);
-            }
-            chatMessageRepository.saveAll(unreadList);
-        }
+        int marked = chatMessageRepository.markAllAsReadByCoupleSpaceAndReceiver(coupleSpaceId, receiverId);
 
         Map<String, Object> zeroCountPayload = Map.of(
                 "coupleSpaceId", coupleSpaceId,
                 "receiverId", receiverId,
                 "unreadCount", 0L
         );
-        syncWebSocketHandler.sendToUser(receiverId, "CHAT_UNREAD_COUNT", zeroCountPayload);
-        syncWebSocketHandler.broadcastToCoupleSpace(coupleSpaceId, "CHAT_UNREAD_COUNT", zeroCountPayload);
-        syncWebSocketHandler.broadcastToCoupleSpace(coupleSpaceId, "MESSAGES_READ", Map.of(
+        syncWebSocketHandler.broadcastToCoupleTopic(coupleSpaceId, "chat", "CHAT_UNREAD_COUNT", zeroCountPayload);
+        syncWebSocketHandler.broadcastToCoupleTopic(coupleSpaceId, "chat", "MESSAGES_READ", Map.of(
                 "coupleSpaceId", coupleSpaceId,
                 "readBy", receiverId,
-                "readCount", unreadList.size()
+                "readCount", marked
         ));
 
         log.info("[Chat Read] Marked {} messages as read for user '{}' in space '{}'",
-                unreadList.size(), receiverId, coupleSpaceId);
-        return unreadList.size();
+                marked, receiverId, coupleSpaceId);
+        return marked;
     }
 }

@@ -30,8 +30,8 @@ public class AuthService {
     private final JwtTokenService jwtTokenService;
     private final SyncWebSocketHandler syncWebSocketHandler;
     private final LoginTicketService loginTicketService;
+    private final org.springframework.transaction.support.TransactionTemplate transactionTemplate;
 
-    @Transactional
     public Map<String, Object> sendEmailOtp(SendEmailOtpRequest request) {
         String email = request.getEmail().trim().toLowerCase();
         emailService.generateAndSendOtp(email, EmailService.OtpPurpose.LOGIN);
@@ -42,7 +42,6 @@ public class AuthService {
         );
     }
 
-    @Transactional
     public Map<String, Object> sendForgotPasswordOtp(SendEmailOtpRequest request) {
         String email = request.getEmail().trim().toLowerCase();
         if (!userRepository.existsByEmailIgnoreCase(email)) {
@@ -56,19 +55,22 @@ public class AuthService {
         );
     }
 
-    @Transactional
     public Map<String, Object> resetPassword(ResetPasswordRequest request) {
         String normalizedEmail = request.getEmail().trim().toLowerCase();
         String code = request.getOtp().trim();
+        // Run BCrypt hashing outside any DB transaction to avoid holding HikariCP connections
+        String encodedPassword = passwordEncoder.encode(request.getNewPassword());
 
-        UserEntity user = userRepository.findByEmailIgnoreCase(normalizedEmail)
-                .orElseThrow(() -> new IllegalArgumentException("No account found with this email: " + normalizedEmail));
+        UserEntity user = transactionTemplate.execute(status -> {
+            UserEntity found = userRepository.findByEmailIgnoreCase(normalizedEmail)
+                    .orElseThrow(() -> new IllegalArgumentException("No account found with this email: " + normalizedEmail));
 
-        emailService.verifyOtp(normalizedEmail, code);
+            emailService.verifyOtp(normalizedEmail, code);
 
-        user.setPasswordHash(passwordEncoder.encode(request.getNewPassword()));
-        user.setUpdatedAt(LocalDateTime.now());
-        userRepository.save(user);
+            found.setPasswordHash(encodedPassword);
+            found.setUpdatedAt(LocalDateTime.now());
+            return userRepository.save(found);
+        });
 
         log.info("Password successfully reset for user: {} ({})", user.getDisplayName(), user.getEmail());
 
@@ -129,7 +131,6 @@ public class AuthService {
                 .build();
     }
 
-    @Transactional
     public AuthResponse register(RegisterRequest request) {
         String normalizedEmail = request.getEmail().trim().toLowerCase();
         if (userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
@@ -140,27 +141,34 @@ public class AuthService {
         if (!"BOYFRIEND".equals(role) && !"GIRLFRIEND".equals(role)) {
             role = "BOYFRIEND";
         }
+        final String resolvedRole = role;
 
+        // Run BCrypt encoding outside any DB transaction
         String userId = "usr_" + UUID.randomUUID().toString().substring(0, 10);
         String encodedPassword = passwordEncoder.encode(request.getPassword());
 
-        UserEntity user = UserEntity.builder()
-                .id(userId)
-                .email(normalizedEmail)
-                .passwordHash(encodedPassword)
-                .displayName(request.getDisplayName().trim())
-                .role(role)
-                .birthday(request.getBirthday())
-                .avatarUrl(request.getAvatarUrl())
-                .batteryLevel(100)
-                .isOnline(true)
-                .currentDeviceId(request.getDeviceId())
-                .currentDeviceName(request.getDeviceName() != null ? request.getDeviceName() : "Mobile App")
-                .createdAt(LocalDateTime.now())
-                .updatedAt(LocalDateTime.now())
-                .build();
+        UserEntity saved = transactionTemplate.execute(status -> {
+            if (userRepository.existsByEmailIgnoreCase(normalizedEmail)) {
+                throw new IllegalArgumentException("An account with this email already exists. Please log in.");
+            }
+            UserEntity user = UserEntity.builder()
+                    .id(userId)
+                    .email(normalizedEmail)
+                    .passwordHash(encodedPassword)
+                    .displayName(request.getDisplayName().trim())
+                    .role(resolvedRole)
+                    .birthday(request.getBirthday())
+                    .avatarUrl(request.getAvatarUrl())
+                    .batteryLevel(100)
+                    .isOnline(true)
+                    .currentDeviceId(request.getDeviceId())
+                    .currentDeviceName(request.getDeviceName() != null ? request.getDeviceName() : "Mobile App")
+                    .createdAt(LocalDateTime.now())
+                    .updatedAt(LocalDateTime.now())
+                    .build();
+            return userRepository.save(user);
+        });
 
-        UserEntity saved = userRepository.save(user);
         String token = jwtTokenService.generateToken(saved.getId(), saved.getEmail(), saved.getRole(), saved.getCoupleSpaceId());
 
         log.info("Registered new user: {} ({}), role: {}", saved.getDisplayName(), saved.getEmail(), saved.getRole());
@@ -172,34 +180,39 @@ public class AuthService {
                 .build();
     }
 
-    @Transactional
     public AuthResponse login(LoginRequest request) {
         String normalizedEmail = request.getEmail().trim().toLowerCase();
-        UserEntity user = userRepository.findByEmailIgnoreCase(normalizedEmail)
+        UserEntity lookup = userRepository.findByEmailIgnoreCase(normalizedEmail)
                 .orElseThrow(() -> new IllegalArgumentException("No account found with this email. Please sign up."));
 
-        if (user.getPasswordHash() == null || !passwordEncoder.matches(request.getPassword(), user.getPasswordHash())) {
+        // Run BCrypt verification outside any DB transaction
+        if (lookup.getPasswordHash() == null || !passwordEncoder.matches(request.getPassword(), lookup.getPasswordHash())) {
             throw new IllegalArgumentException("Incorrect password. Please try again.");
         }
 
-        AuthResponse intercepted = maybeInterceptSecondaryDeviceLogin(user, request.getDeviceId(), request.getDeviceName());
-        if (intercepted != null) {
-            return intercepted;
-        }
+        return transactionTemplate.execute(status -> {
+            UserEntity user = userRepository.findById(lookup.getId())
+                    .orElseThrow(() -> new IllegalArgumentException("No account found with this email. Please sign up."));
 
-        applyDeviceSession(user, request.getDeviceId(), request.getDeviceName());
-        user.setIsOnline(true);
-        userRepository.save(user);
+            AuthResponse intercepted = maybeInterceptSecondaryDeviceLogin(user, request.getDeviceId(), request.getDeviceName());
+            if (intercepted != null) {
+                return intercepted;
+            }
 
-        String token = jwtTokenService.generateToken(user.getId(), user.getEmail(), user.getRole(), user.getCoupleSpaceId());
-        log.info("User logged in: {} ({})", user.getDisplayName(), user.getEmail());
+            applyDeviceSession(user, request.getDeviceId(), request.getDeviceName());
+            user.setIsOnline(true);
+            userRepository.save(user);
 
-        return AuthResponse.builder()
-                .token(token)
-                .user(UserProfileDto.fromEntity(user))
-                .requiresApproval(false)
-                .message("Welcome back, " + user.getDisplayName() + "!")
-                .build();
+            String token = jwtTokenService.generateToken(user.getId(), user.getEmail(), user.getRole(), user.getCoupleSpaceId());
+            log.info("User logged in: {} ({})", user.getDisplayName(), user.getEmail());
+
+            return AuthResponse.builder()
+                    .token(token)
+                    .user(UserProfileDto.fromEntity(user))
+                    .requiresApproval(false)
+                    .message("Welcome back, " + user.getDisplayName() + "!")
+                    .build();
+        });
     }
 
     private AuthResponse maybeInterceptSecondaryDeviceLogin(UserEntity user, String deviceId, String deviceName) {
@@ -414,7 +427,6 @@ public class AuthService {
                                     "daysTogether", days,
                                     "serverTime", nowUtc.toString()
                             );
-                            syncWebSocketHandler.broadcastToCoupleSpace(cs.getId(), "ANNIVERSARY_UPDATED", eventData);
                             syncWebSocketHandler.broadcastToCoupleTopic(cs.getId(), "status", "ANNIVERSARY_UPDATED", eventData);
                         });
                     }

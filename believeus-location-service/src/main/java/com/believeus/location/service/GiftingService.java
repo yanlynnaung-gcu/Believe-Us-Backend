@@ -102,23 +102,28 @@ public class GiftingService {
 
         chatService.sendMessage(chatDto);
 
-        // Broadcast GIFT_RECEIVED event via WebSocket to receiver and couple space
-        syncWebSocketHandler.sendToUser(request.getReceiverId(), "GIFT_RECEIVED", response);
-        syncWebSocketHandler.broadcastToCoupleSpace(request.getCoupleSpaceId(), "GIFT_RECEIVED", response);
+        // Broadcast GIFT_RECEIVED event once to couple space
+        syncWebSocketHandler.broadcastToCoupleTopic(request.getCoupleSpaceId(), "gifts", "GIFT_RECEIVED", response);
 
-        // Send High-Priority FCM Push Notification for Gift Arrival
-        userRepository.findById(request.getReceiverId()).ifPresent(recipient -> {
-            String senderName = userRepository.findById(request.getSenderId())
-                    .map(UserEntity::getDisplayName)
-                    .orElse("My Love");
-            firebaseMessagingService.sendGiftReceivedNotification(
-                    recipient,
-                    senderName,
-                    request.getProvider() != null ? request.getProvider() : "KBZPay",
-                    formattedAmount,
-                    request.getPackageTitle()
-            );
-        });
+        // Send High-Priority FCM Push Notification for Gift Arrival after commit
+        final String receiverId = request.getReceiverId();
+        final String senderId = request.getSenderId();
+        final String provider = request.getProvider() != null ? request.getProvider() : "KBZPay";
+        final String packageTitle = request.getPackageTitle();
+        PostCommitDispatcher.runAfterCommit(() ->
+                userRepository.findById(receiverId).ifPresent(recipient -> {
+                    String senderName = userRepository.findById(senderId)
+                            .map(UserEntity::getDisplayName)
+                            .orElse("My Love");
+                    firebaseMessagingService.sendGiftReceivedNotification(
+                            recipient,
+                            senderName,
+                            provider,
+                            formattedAmount,
+                            packageTitle
+                    );
+                })
+        );
 
         log.info("[Gift Processed] {} MMK sent via {} to {}", request.getAmountMmK(), request.getProvider(), request.getReceiverId());
         return response;
@@ -131,25 +136,17 @@ public class GiftingService {
 
     @Transactional
     public long markGiftsAsSeen(String coupleSpaceId, String receiverId) {
-        List<GiftTransactionEntity> unseen = giftTransactionRepository
-                .findByCoupleSpaceIdAndReceiverIdAndIsOpenedFalse(coupleSpaceId, receiverId);
-        if (!unseen.isEmpty()) {
-            for (GiftTransactionEntity g : unseen) {
-                g.setIsOpened(true);
-            }
-            giftTransactionRepository.saveAll(unseen);
-        }
+        int marked = giftTransactionRepository.markAllAsSeenByCoupleSpaceAndReceiver(coupleSpaceId, receiverId);
 
         Map<String, Object> zeroPayload = Map.of(
                 "coupleSpaceId", coupleSpaceId,
                 "receiverId", receiverId,
                 "unseenCount", 0L
         );
-        syncWebSocketHandler.sendToUser(receiverId, "GIFT_SEEN", zeroPayload);
-        syncWebSocketHandler.broadcastToCoupleSpace(coupleSpaceId, "GIFT_SEEN", zeroPayload);
+        syncWebSocketHandler.broadcastToCoupleTopic(coupleSpaceId, "gifts", "GIFT_SEEN", zeroPayload);
 
         log.info("[Gifts Seen] Marked {} unseen gifts as opened for user '{}' in space '{}'",
-                unseen.size(), receiverId, coupleSpaceId);
-        return unseen.size();
+                marked, receiverId, coupleSpaceId);
+        return marked;
     }
 }

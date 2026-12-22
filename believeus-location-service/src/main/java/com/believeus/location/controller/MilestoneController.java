@@ -23,10 +23,12 @@ public class MilestoneController {
 
     @GetMapping
     public ResponseEntity<List<MilestoneDto>> getMilestones(
-            @RequestParam(value = "coupleSpaceId", required = false) String paramSpaceId
+            @RequestParam(value = "coupleSpaceId", required = false) String paramSpaceId,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size
     ) {
         String coupleSpaceId = resolveCoupleSpaceId(paramSpaceId);
-        return ResponseEntity.ok(milestoneService.getMilestones(coupleSpaceId));
+        return ResponseEntity.ok(milestoneService.getMilestones(coupleSpaceId, page, size));
     }
 
     @PostMapping

@@ -6,6 +6,7 @@ import com.believeus.location.repository.MilestoneRepository;
 import com.believeus.location.websocket.SyncWebSocketHandler;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -18,15 +19,26 @@ import java.util.UUID;
 @Slf4j
 public class MilestoneService {
 
+    private static final int DEFAULT_PAGE_SIZE = 50;
+    private static final int MAX_PAGE_SIZE = 100;
+
     private final MilestoneRepository milestoneRepository;
     private final SyncWebSocketHandler syncWebSocketHandler;
 
     @Transactional(readOnly = true)
     public List<MilestoneDto> getMilestones(String coupleSpaceId) {
+        return getMilestones(coupleSpaceId, 0, DEFAULT_PAGE_SIZE);
+    }
+
+    @Transactional(readOnly = true)
+    public List<MilestoneDto> getMilestones(String coupleSpaceId, int page, int size) {
         if (coupleSpaceId == null || coupleSpaceId.isBlank()) {
             return List.of();
         }
-        return milestoneRepository.findByCoupleSpaceIdOrderByTargetDateAsc(coupleSpaceId)
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(Math.max(1, size), MAX_PAGE_SIZE);
+        return milestoneRepository
+                .findByCoupleSpaceIdOrderByTargetDateAsc(coupleSpaceId, PageRequest.of(safePage, safeSize))
                 .stream()
                 .map(MilestoneDto::fromEntity)
                 .toList();

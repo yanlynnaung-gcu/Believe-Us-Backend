@@ -10,7 +10,8 @@ import java.time.LocalDateTime;
         name = "gift_transactions",
         indexes = {
                 @Index(name = "idx_gift_couple_space", columnList = "couple_space_id"),
-                @Index(name = "idx_gift_space_created", columnList = "couple_space_id, createdAt")
+                @Index(name = "idx_gift_space_created", columnList = "couple_space_id, createdAt"),
+                @Index(name = "idx_gift_space_receiver_opened", columnList = "couple_space_id, receiverId, isOpened")
         }
 )
 @Getter

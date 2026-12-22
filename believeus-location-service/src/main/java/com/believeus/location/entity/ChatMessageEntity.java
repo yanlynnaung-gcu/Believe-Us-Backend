@@ -10,7 +10,9 @@ import java.time.LocalDateTime;
         name = "chat_messages",
         indexes = {
                 @Index(name = "idx_chat_msg_couple_space", columnList = "couple_space_id"),
-                @Index(name = "idx_chat_msg_space_created", columnList = "couple_space_id, createdAt")
+                @Index(name = "idx_chat_msg_space_created", columnList = "couple_space_id, createdAt"),
+                @Index(name = "idx_chat_msg_space_receiver_read", columnList = "couple_space_id, receiverId, isRead"),
+                @Index(name = "idx_chat_msg_receiver_read", columnList = "receiverId, isRead")
         }
 )
 @Getter
@@ -43,10 +45,10 @@ public class ChatMessageEntity {
 
     private Integer audioDurationSeconds;
 
-    @Lob
+    @Column(columnDefinition = "TEXT")
     private String waveformSamplesJson;
 
-    @Lob
+    @Column(columnDefinition = "TEXT")
     private String giftDataJson;
 
     @Column(nullable = false)

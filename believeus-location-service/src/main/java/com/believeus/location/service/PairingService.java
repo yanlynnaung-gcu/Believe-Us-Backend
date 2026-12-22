@@ -39,12 +39,12 @@ public class PairingService {
     private static final Duration CODE_TTL = Duration.ofMinutes(30);
 
     @Transactional
-    public synchronized String getOrCreateInviteCode(String userId) {
+    public String getOrCreateInviteCode(String userId) {
         return generateOrRetrieveCode(userId, false);
     }
 
     @Transactional
-    public synchronized String forceGenerateNewCode(String userId) {
+    public String forceGenerateNewCode(String userId) {
         return generateOrRetrieveCode(userId, true);
     }
 
@@ -100,7 +100,7 @@ public class PairingService {
     }
 
     @Transactional
-    public synchronized CoupleSpaceResponse pairWithCode(String currentUserId, String inviteCode) {
+    public CoupleSpaceResponse pairWithCode(String currentUserId, String inviteCode) {
         if (inviteCode == null || inviteCode.trim().isEmpty()) {
             throw new IllegalArgumentException("Invite code cannot be empty. Please enter your partner's 6-digit code.");
         }
@@ -189,18 +189,23 @@ public class PairingService {
         syncWebSocketHandler.sendToUser(targetUserId, "COUPLE_PAIRED", response);
         syncWebSocketHandler.sendToUser(currentUserId, "COUPLE_PAIRED", response);
 
-        // 8. Send High-Priority FCM Push Notifications for Pair Connection
-        userRepository.findById(targetUserId).ifPresent(targetUser -> {
-            String partnerName = userRepository.findById(currentUserId)
-                    .map(UserEntity::getDisplayName)
-                    .orElse("Your Partner");
-            firebaseMessagingService.sendCouplePairedNotification(targetUser, partnerName, spaceId);
-        });
-        userRepository.findById(currentUserId).ifPresent(currentUser -> {
-            String partnerName = userRepository.findById(targetUserId)
-                    .map(UserEntity::getDisplayName)
-                    .orElse("Your Partner");
-            firebaseMessagingService.sendCouplePairedNotification(currentUser, partnerName, spaceId);
+        // 8. Send High-Priority FCM Push Notifications for Pair Connection after commit
+        final String targetId = targetUserId;
+        final String currentId = currentUserId;
+        final String createdSpaceId = spaceId;
+        PostCommitDispatcher.runAfterCommit(() -> {
+            userRepository.findById(targetId).ifPresent(targetUser -> {
+                String partnerName = userRepository.findById(currentId)
+                        .map(UserEntity::getDisplayName)
+                        .orElse("Your Partner");
+                firebaseMessagingService.sendCouplePairedNotification(targetUser, partnerName, createdSpaceId);
+            });
+            userRepository.findById(currentId).ifPresent(currentUser -> {
+                String partnerName = userRepository.findById(targetId)
+                        .map(UserEntity::getDisplayName)
+                        .orElse("Your Partner");
+                firebaseMessagingService.sendCouplePairedNotification(currentUser, partnerName, createdSpaceId);
+            });
         });
 
         log.info("Successfully paired user: {} with partner: {} using code: {} in couple space: {}",
@@ -297,12 +302,18 @@ public class PairingService {
                 "daysTogether", daysTogether,
                 "serverTime", serverNowUtc.toString()
         );
-        syncWebSocketHandler.broadcastToCoupleSpace(coupleSpaceId, "ANNIVERSARY_UPDATED", eventData);
         syncWebSocketHandler.broadcastToCoupleTopic(coupleSpaceId, "status", "ANNIVERSARY_UPDATED", eventData);
 
         log.info("Updated anniversary date for couple space {}: {} (days: {})", coupleSpaceId, newDate, daysTogether);
 
         return getCoupleSummary(coupleSpaceId, null);
+    }
+
+    @Transactional(readOnly = true)
+    public String getCoverPhotoUrl(String coupleSpaceId) {
+        return coupleSpaceRepository.findById(coupleSpaceId)
+                .map(CoupleSpaceEntity::getCoverPhotoUrl)
+                .orElse(null);
     }
 
     @Transactional
