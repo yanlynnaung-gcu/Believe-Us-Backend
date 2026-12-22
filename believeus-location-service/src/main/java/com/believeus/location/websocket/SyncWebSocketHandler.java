@@ -1,5 +1,8 @@
 package com.believeus.location.websocket;
 
+import com.believeus.location.model.dto.EmergencySOSRequest;
+import com.believeus.location.repository.UserRepository;
+import com.believeus.location.service.EmergencyAlertService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Lazy;
@@ -17,6 +20,8 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
 
     private final ObjectMapper objectMapper;
     private final CoupleEventPublisher coupleEventPublisher;
+    private final EmergencyAlertService emergencyAlertService;
+    private final UserRepository userRepository;
 
     // session.getId() -> WebSocketSession
     private final Map<String, WebSocketSession> activeSessions = new ConcurrentHashMap<>();
@@ -35,15 +40,33 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
 
     public SyncWebSocketHandler(
             ObjectMapper objectMapper,
-            @Lazy CoupleEventPublisher coupleEventPublisher) {
+            @Lazy CoupleEventPublisher coupleEventPublisher,
+            @Lazy EmergencyAlertService emergencyAlertService,
+            UserRepository userRepository) {
         this.objectMapper = objectMapper;
         this.coupleEventPublisher = coupleEventPublisher;
+        this.emergencyAlertService = emergencyAlertService;
+        this.userRepository = userRepository;
     }
 
     @Override
     public void afterConnectionEstablished(WebSocketSession session) {
         activeSessions.put(session.getId(), session);
         sessionTopicsMap.put(session.getId(), ConcurrentHashMap.newKeySet());
+
+        Map<String, Object> attrs = safeAttributes(session);
+        if (Boolean.TRUE.equals(attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_AUTHENTICATED))) {
+            String verifiedUserId = (String) attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_USER_ID);
+            String verifiedSpaceId = (String) attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_COUPLE_SPACE_ID);
+            if (verifiedUserId != null && !verifiedUserId.isBlank()) {
+                userSessionMap.put(verifiedUserId, session.getId());
+                sessionUserMap.put(session.getId(), verifiedUserId);
+            }
+            if (verifiedSpaceId != null && !verifiedSpaceId.isBlank()) {
+                registerSpaceTopics(session.getId(), verifiedSpaceId);
+            }
+        }
+
         log.info("[WS Connected] Session ID: {}, Remote: {}", session.getId(), session.getRemoteAddress());
     }
 
@@ -56,63 +79,270 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
             String action = (String) json.get("action");
 
             if ("SUBSCRIBE".equalsIgnoreCase(action) || "SUBSCRIBE_TOPIC".equalsIgnoreCase(action)) {
-                String userId = (String) json.get("userId");
-                String spaceId = (String) json.get("coupleSpaceId");
-                String explicitTopic = (String) json.get("topic");
-
-                Set<String> topics = sessionTopicsMap.computeIfAbsent(session.getId(), k -> ConcurrentHashMap.newKeySet());
-
-                if (userId != null && !userId.isBlank()) {
-                    userSessionMap.put(userId, session.getId());
-                    sessionUserMap.put(session.getId(), userId);
-                    log.info("[WS Subscribed User] User: '{}' mapped to Session '{}'", userId, session.getId());
-                }
-
-                if (spaceId != null && !spaceId.isBlank()) {
-                    sessionSpaceMap.put(session.getId(), spaceId);
-                    // Automatically subscribe to isolated dynamic couple room topics
-                    String basePattern = "/topic/couple." + spaceId + ".*";
-                    topics.add(basePattern);
-                    topics.add("/topic/couple." + spaceId + ".chat");
-                    topics.add("/topic/couple." + spaceId + ".location");
-                    topics.add("/topic/couple." + spaceId + ".gifts");
-                    topics.add("/topic/couple." + spaceId + ".status");
-                    topics.add("/topic/couple." + spaceId + ".milestones");
-                    topics.add("/topic/couple." + spaceId + ".emergency");
-                    log.info("[WS Subscribed Dynamic Space Room] Session '{}' subscribed to: {}", session.getId(), basePattern);
-                }
-
-                if (explicitTopic != null && !explicitTopic.isBlank()) {
-                    topics.add(explicitTopic.trim());
-                    log.info("[WS Explicit Topic Subscribed] Session '{}' subscribed to: '{}'", session.getId(), explicitTopic);
-                }
-
-                @SuppressWarnings("unchecked")
-                List<String> explicitTopicsList = (List<String>) json.get("topics");
-                if (explicitTopicsList != null) {
-                    topics.addAll(explicitTopicsList);
-                }
-
-                // Send subscription confirmation envelope
-                sendJson(session, Map.of(
-                        "event", "SUBSCRIBED",
-                        "status", "CONNECTED",
-                        "userId", userId != null ? userId : "",
-                        "coupleSpaceId", spaceId != null ? spaceId : "",
-                        "subscribedTopics", new ArrayList<>(topics)
-                ));
+                handleSubscribe(session, json);
             } else if ("UNSUBSCRIBE_TOPIC".equalsIgnoreCase(action)) {
                 String topicToUnsub = (String) json.get("topic");
                 Set<String> topics = sessionTopicsMap.get(session.getId());
                 if (topics != null && topicToUnsub != null) {
                     topics.remove(topicToUnsub.trim());
                 }
+            } else if ("EVENT".equalsIgnoreCase(action)) {
+                handleIncomingEvent(session, json);
             } else if ("PING".equalsIgnoreCase(action)) {
                 sendJson(session, Map.of("event", "PONG", "timestamp", System.currentTimeMillis()));
             }
         } catch (Exception e) {
             log.error("[WS Handle Error] {}", e.getMessage(), e);
         }
+    }
+
+    private void handleSubscribe(WebSocketSession session, Map<String, Object> json) {
+        Map<String, Object> attrs = safeAttributes(session);
+        boolean isAuthenticated = Boolean.TRUE.equals(attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_AUTHENTICATED));
+        String verifiedUserId = isAuthenticated
+                ? (String) attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_USER_ID)
+                : null;
+        String verifiedSpaceId = isAuthenticated
+                ? (String) attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_COUPLE_SPACE_ID)
+                : null;
+
+        String requestedUserId = (String) json.get("userId");
+        String requestedSpaceId = (String) json.get("coupleSpaceId");
+        String explicitTopic = (String) json.get("topic");
+
+        String effectiveUserId = isAuthenticated ? verifiedUserId : requestedUserId;
+        if (isAuthenticated && requestedSpaceId != null && !requestedSpaceId.isBlank()) {
+            if (verifiedSpaceId == null || !verifiedSpaceId.equals(requestedSpaceId)) {
+                log.warn("[WS Auth] Session '{}' denied subscribe to foreign space '{}'", session.getId(), requestedSpaceId);
+                sendJson(session, Map.of(
+                        "event", "ERROR",
+                        "message", "Data Isolation Enforced: Unauthorized coupleSpaceId"
+                ));
+                return;
+            }
+        }
+        String effectiveSpaceId = isAuthenticated ? verifiedSpaceId : requestedSpaceId;
+
+        Set<String> topics = sessionTopicsMap.computeIfAbsent(session.getId(), k -> ConcurrentHashMap.newKeySet());
+
+        if (effectiveUserId != null && !effectiveUserId.isBlank()) {
+            userSessionMap.put(effectiveUserId, session.getId());
+            sessionUserMap.put(session.getId(), effectiveUserId);
+            log.info("[WS Subscribed User] User: '{}' mapped to Session '{}'", effectiveUserId, session.getId());
+        }
+
+        if (effectiveSpaceId != null && !effectiveSpaceId.isBlank()) {
+            registerSpaceTopics(session.getId(), effectiveSpaceId);
+            log.info("[WS Subscribed Dynamic Space Room] Session '{}' subscribed to: /topic/couple.{}.*", session.getId(), effectiveSpaceId);
+        }
+
+        if (explicitTopic != null && !explicitTopic.isBlank() && isTopicAuthorized(explicitTopic.trim(), isAuthenticated, verifiedSpaceId)) {
+            topics.add(explicitTopic.trim());
+            log.info("[WS Explicit Topic Subscribed] Session '{}' subscribed to: '{}'", session.getId(), explicitTopic);
+        }
+
+        @SuppressWarnings("unchecked")
+        List<String> explicitTopicsList = (List<String>) json.get("topics");
+        if (explicitTopicsList != null) {
+            for (String t : explicitTopicsList) {
+                if (t != null && !t.isBlank() && isTopicAuthorized(t.trim(), isAuthenticated, verifiedSpaceId)) {
+                    topics.add(t.trim());
+                }
+            }
+        }
+
+        sendJson(session, Map.of(
+                "event", "SUBSCRIBED",
+                "status", "CONNECTED",
+                "userId", effectiveUserId != null ? effectiveUserId : "",
+                "coupleSpaceId", effectiveSpaceId != null ? effectiveSpaceId : "",
+                "subscribedTopics", new ArrayList<>(topics)
+        ));
+    }
+
+    private void handleIncomingEvent(WebSocketSession session, Map<String, Object> json) {
+        Map<String, Object> attrs = safeAttributes(session);
+        boolean isAuthenticated = Boolean.TRUE.equals(attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_AUTHENTICATED));
+        String verifiedUserId = isAuthenticated
+                ? (String) attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_USER_ID)
+                : null;
+        String verifiedSpaceId = isAuthenticated
+                ? (String) attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_COUPLE_SPACE_ID)
+                : null;
+
+        String eventType = (String) json.get("event");
+        if (eventType == null || eventType.isBlank()) {
+            return;
+        }
+
+        String requestedSpaceId = (String) json.get("coupleSpaceId");
+        String topic = (String) json.get("topic");
+
+        if (isAuthenticated) {
+            if (requestedSpaceId != null && !requestedSpaceId.isBlank()
+                    && (verifiedSpaceId == null || !verifiedSpaceId.equals(requestedSpaceId))) {
+                log.warn("[WS Auth] Session '{}' denied event '{}' for foreign space '{}'", session.getId(), eventType, requestedSpaceId);
+                sendJson(session, Map.of(
+                        "event", "ERROR",
+                        "message", "Data Isolation Enforced: Unauthorized coupleSpaceId"
+                ));
+                return;
+            }
+            if (topic != null && !topic.isBlank() && !isTopicAuthorized(topic.trim(), true, verifiedSpaceId)) {
+                log.warn("[WS Auth] Session '{}' denied event '{}' to unauthorized topic '{}'", session.getId(), eventType, topic);
+                sendJson(session, Map.of(
+                        "event", "ERROR",
+                        "message", "Data Isolation Enforced: Unauthorized topic"
+                ));
+                return;
+            }
+        }
+
+        String effectiveUserId = isAuthenticated
+                ? verifiedUserId
+                : Optional.ofNullable(sessionUserMap.get(session.getId())).orElse((String) json.get("senderId"));
+        String effectiveSpaceId = isAuthenticated
+                ? verifiedSpaceId
+                : Optional.ofNullable(sessionSpaceMap.get(session.getId())).orElse(requestedSpaceId);
+
+        if (effectiveSpaceId == null || effectiveSpaceId.isBlank()) {
+            sendJson(session, Map.of(
+                    "event", "ERROR",
+                    "message", "Couple Space required for event '" + eventType + "'"
+            ));
+            return;
+        }
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = json.get("data") instanceof Map<?, ?> rawMap
+                ? new HashMap<>((Map<String, Object>) rawMap)
+                : new HashMap<>();
+
+        String upperEvent = eventType.toUpperCase(Locale.ROOT);
+        switch (upperEvent) {
+            case "EMERGENCY_ALERT", "EMERGENCY_SOS" -> {
+                if (effectiveUserId == null || effectiveUserId.isBlank()) {
+                    sendJson(session, Map.of("event", "ERROR", "message", "Authenticated user required for EMERGENCY_ALERT"));
+                    return;
+                }
+                EmergencySOSRequest sosRequest = EmergencySOSRequest.builder()
+                        .latitude(toDouble(data.get("latitude"), 0.0))
+                        .longitude(toDouble(data.get("longitude"), 0.0))
+                        .timestamp(toLong(data.get("timestamp"), System.currentTimeMillis()))
+                        .message(data.get("message") != null ? String.valueOf(data.get("message")) : null)
+                        .address(data.get("address") != null ? String.valueOf(data.get("address")) : "")
+                        .build();
+                String providedAlertId = data.get("alertId") != null ? String.valueOf(data.get("alertId")) : null;
+                emergencyAlertService.triggerAlert(effectiveUserId, effectiveSpaceId, sosRequest, providedAlertId);
+            }
+            case "EMERGENCY_RESOLVED" -> {
+                String alertId = data.get("alertId") != null ? String.valueOf(data.get("alertId")) : null;
+                emergencyAlertService.acknowledgeAlert(alertId, effectiveUserId, effectiveSpaceId);
+            }
+            case "LOCATION_UPDATE", "LOCATION_HEARTBEAT" -> {
+                Double lat = toNullableDouble(data.get("latitude"));
+                Double lng = toNullableDouble(data.get("longitude"));
+                if (effectiveUserId != null && !effectiveUserId.isBlank() && lat != null && lng != null) {
+                    userRepository.findById(effectiveUserId).ifPresent(user -> {
+                        user.setLastLatitude(lat);
+                        user.setLastLongitude(lng);
+                        Integer battery = toNullableInt(data.get("batteryLevel"));
+                        if (battery != null) {
+                            user.setBatteryLevel(battery);
+                        }
+                        user.setIsOnline(true);
+                        userRepository.save(user);
+                    });
+                }
+                if (effectiveUserId != null) {
+                    data.put("senderId", effectiveUserId);
+                }
+                data.put("coupleSpaceId", effectiveSpaceId);
+                broadcastToCoupleTopic(effectiveSpaceId, "location", "LOCATION_UPDATE", data);
+            }
+            default -> {
+                String subTopic = extractSubTopic(topic, effectiveSpaceId);
+                if (effectiveUserId != null) {
+                    data.putIfAbsent("senderId", effectiveUserId);
+                }
+                data.putIfAbsent("coupleSpaceId", effectiveSpaceId);
+                broadcastToCoupleTopic(effectiveSpaceId, subTopic, eventType, data);
+            }
+        }
+    }
+
+    private void registerSpaceTopics(String sessionId, String spaceId) {
+        sessionSpaceMap.put(sessionId, spaceId);
+        Set<String> topics = sessionTopicsMap.computeIfAbsent(sessionId, k -> ConcurrentHashMap.newKeySet());
+        topics.add("/topic/couple." + spaceId + ".*");
+        topics.add("/topic/couple." + spaceId + ".chat");
+        topics.add("/topic/couple." + spaceId + ".location");
+        topics.add("/topic/couple." + spaceId + ".gifts");
+        topics.add("/topic/couple." + spaceId + ".status");
+        topics.add("/topic/couple." + spaceId + ".milestones");
+        topics.add("/topic/couple." + spaceId + ".emergency");
+    }
+
+    private boolean isTopicAuthorized(String topic, boolean isAuthenticated, String verifiedSpaceId) {
+        if (!isAuthenticated) {
+            return true;
+        }
+        if (topic.startsWith("/topic/couple.")) {
+            return verifiedSpaceId != null && !verifiedSpaceId.isBlank()
+                    && topic.startsWith("/topic/couple." + verifiedSpaceId + ".");
+        }
+        return true;
+    }
+
+    private String extractSubTopic(String topic, String spaceId) {
+        if (topic == null || topic.isBlank()) {
+            return "status";
+        }
+        String prefix = "/topic/couple." + spaceId + ".";
+        if (topic.startsWith(prefix) && topic.length() > prefix.length()) {
+            return topic.substring(prefix.length());
+        }
+        return "status";
+    }
+
+    private Map<String, Object> safeAttributes(WebSocketSession session) {
+        Map<String, Object> attrs = session.getAttributes();
+        return attrs != null ? attrs : Collections.emptyMap();
+    }
+
+    private Double toDouble(Object value, double fallback) {
+        Double parsed = toNullableDouble(value);
+        return parsed != null ? parsed : fallback;
+    }
+
+    private Double toNullableDouble(Object value) {
+        if (value instanceof Number n) return n.doubleValue();
+        if (value instanceof String s) {
+            try {
+                return Double.parseDouble(s);
+            } catch (NumberFormatException ignored) {}
+        }
+        return null;
+    }
+
+    private Long toLong(Object value, long fallback) {
+        if (value instanceof Number n) return n.longValue();
+        if (value instanceof String s) {
+            try {
+                return Long.parseLong(s);
+            } catch (NumberFormatException ignored) {}
+        }
+        return fallback;
+    }
+
+    private Integer toNullableInt(Object value) {
+        if (value instanceof Number n) return n.intValue();
+        if (value instanceof String s) {
+            try {
+                return Integer.parseInt(s);
+            } catch (NumberFormatException ignored) {}
+        }
+        return null;
     }
 
     @Override
@@ -181,7 +411,6 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
     }
 
     private boolean matchesTopic(String publishTopic, String coupleSpaceId, String sid, Set<String> subscribedTopics) {
-        // Direct match with coupleSpaceId mapping
         if (coupleSpaceId != null && coupleSpaceId.equals(sessionSpaceMap.get(sid))) {
             return true;
         }
@@ -195,7 +424,7 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
                 return true;
             }
             if (pattern.endsWith(".*")) {
-                String prefix = pattern.substring(0, pattern.length() - 1); // remove "*"
+                String prefix = pattern.substring(0, pattern.length() - 1);
                 if (publishTopic.startsWith(prefix)) {
                     return true;
                 }

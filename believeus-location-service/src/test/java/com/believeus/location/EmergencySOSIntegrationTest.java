@@ -2,13 +2,27 @@ package com.believeus.location;
 
 import com.believeus.location.controller.EmergencyController;
 import com.believeus.location.entity.CoupleSpaceEntity;
+import com.believeus.location.entity.EmergencyAlertEntity;
 import com.believeus.location.entity.UserEntity;
 import com.believeus.location.model.dto.EmergencySOSRequest;
 import com.believeus.location.model.dto.EmergencySOSResponse;
 import com.believeus.location.repository.CoupleSpaceRepository;
+import com.believeus.location.repository.EmergencyAlertRepository;
 import com.believeus.location.repository.UserRepository;
 import com.believeus.location.security.UserPrincipal;
 import com.believeus.location.service.FirebaseMessagingService;
+import com.believeus.location.service.JwtTokenService;
+import com.believeus.location.websocket.JwtWebSocketHandshakeInterceptor;
+import com.believeus.location.websocket.SyncWebSocketHandler;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.http.server.ServletServerHttpRequest;
+import org.springframework.http.server.ServletServerHttpResponse;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.web.socket.TextMessage;
+import org.springframework.web.socket.WebSocketSession;
+import org.mockito.Mockito;
+import java.util.HashMap;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -42,12 +56,28 @@ class EmergencySOSIntegrationTest {
     @Autowired
     private FirebaseMessagingService firebaseMessagingService;
 
+    @Autowired
+    private EmergencyAlertRepository emergencyAlertRepository;
+
+    @Autowired
+    private JwtWebSocketHandshakeInterceptor handshakeInterceptor;
+
+    @Autowired
+    private JwtTokenService jwtTokenService;
+
+    @Autowired
+    private SyncWebSocketHandler syncWebSocketHandler;
+
+    @Autowired
+    private ObjectMapper objectMapper;
+
     private static final String SPACE_ID = "space_sos_test_001";
     private static final String USER_ID = "usr_sos_sender";
     private static final String PARTNER_ID = "usr_sos_partner";
 
     @BeforeEach
     void setUp() {
+        emergencyAlertRepository.deleteAll();
         coupleSpaceRepository.deleteAll();
         userRepository.deleteAll();
         firebaseMessagingService.getSentNotificationsHistory().clear();
@@ -151,6 +181,144 @@ class EmergencySOSIntegrationTest {
         assertEquals("EMERGENCY_SOS", dataPayload.get("type"));
         assertEquals("/emergency-alarm", dataPayload.get("route"));
         assertEquals("true", dataPayload.get("alarm"));
+
+        // Verify alert persisted in DB and returned via unacknowledged endpoint
+        EmergencyAlertEntity persisted = emergencyAlertRepository.findById(body.getAlertId()).orElseThrow();
+        assertFalse(persisted.isAcknowledged());
+        assertEquals("ACTIVE_EMERGENCY", persisted.getStatus());
+
+        List<EmergencySOSResponse> unacked = emergencyController.getUnacknowledgedAlerts().getBody();
+        assertNotNull(unacked);
+        assertEquals(1, unacked.size());
+        assertEquals(body.getAlertId(), unacked.get(0).getAlertId());
+
+        // Acknowledge alert and verify cleared from unacknowledged list
+        emergencyController.acknowledgeAlert(body.getAlertId());
+        assertTrue(emergencyAlertRepository.findById(body.getAlertId()).orElseThrow().isAcknowledged());
+        assertTrue(emergencyController.getUnacknowledgedAlerts().getBody().isEmpty());
+    }
+
+    @Test
+    @DisplayName("WebSocket handshake enforces JWT authentication and populates session attributes")
+    void testWebSocketHandshakeJwtAuth() {
+        String validToken = jwtTokenService.generateToken(USER_ID, "sender@believeus.app", "BOYFRIEND", SPACE_ID);
+
+        // Missing token -> rejected (401)
+        MockHttpServletRequest missingReq = new MockHttpServletRequest("GET", "/ws");
+        MockHttpServletResponse missingResp = new MockHttpServletResponse();
+        assertFalse(handshakeInterceptor.beforeHandshake(
+                new ServletServerHttpRequest(missingReq),
+                new ServletServerHttpResponse(missingResp),
+                syncWebSocketHandler,
+                new HashMap<>()
+        ));
+        assertEquals(401, missingResp.getStatus());
+
+        // Invalid token -> rejected (401)
+        MockHttpServletRequest badReq = new MockHttpServletRequest("GET", "/ws");
+        badReq.setQueryString("token=invalid.jwt.here");
+        badReq.setParameter("token", "invalid.jwt.here");
+        MockHttpServletResponse badResp = new MockHttpServletResponse();
+        assertFalse(handshakeInterceptor.beforeHandshake(
+                new ServletServerHttpRequest(badReq),
+                new ServletServerHttpResponse(badResp),
+                syncWebSocketHandler,
+                new HashMap<>()
+        ));
+        assertEquals(401, badResp.getStatus());
+
+        // Valid query token -> accepted with verified attributes
+        Map<String, Object> attrs = new HashMap<>();
+        MockHttpServletRequest okReq = new MockHttpServletRequest("GET", "/ws");
+        okReq.setQueryString("token=" + validToken);
+        okReq.setParameter("token", validToken);
+        MockHttpServletResponse okResp = new MockHttpServletResponse();
+        assertTrue(handshakeInterceptor.beforeHandshake(
+                new ServletServerHttpRequest(okReq),
+                new ServletServerHttpResponse(okResp),
+                syncWebSocketHandler,
+                attrs
+        ));
+        assertEquals(true, attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_AUTHENTICATED));
+        assertEquals(USER_ID, attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_USER_ID));
+        assertEquals(SPACE_ID, attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_COUPLE_SPACE_ID));
+    }
+
+    @Test
+    @DisplayName("Authenticated WebSocket session persists EMERGENCY_ALERT, handles LOCATION_UPDATE, and blocks foreign space")
+    void testWebSocketEmergencyAndLocationEvents() throws Exception {
+        WebSocketSession session = Mockito.mock(WebSocketSession.class);
+        Map<String, Object> attrs = new HashMap<>();
+        attrs.put(JwtWebSocketHandshakeInterceptor.ATTR_AUTHENTICATED, true);
+        attrs.put(JwtWebSocketHandshakeInterceptor.ATTR_USER_ID, USER_ID);
+        attrs.put(JwtWebSocketHandshakeInterceptor.ATTR_COUPLE_SPACE_ID, SPACE_ID);
+
+        Mockito.when(session.getId()).thenReturn("ws_sos_test_session");
+        Mockito.when(session.getAttributes()).thenReturn(attrs);
+        Mockito.when(session.isOpen()).thenReturn(true);
+
+        syncWebSocketHandler.afterConnectionEstablished(session);
+
+        // Send EMERGENCY_ALERT via WebSocket
+        String sosEvent = objectMapper.writeValueAsString(Map.of(
+                "action", "EVENT",
+                "event", "EMERGENCY_ALERT",
+                "coupleSpaceId", SPACE_ID,
+                "topic", "/topic/couple." + SPACE_ID + ".emergency",
+                "data", Map.of(
+                        "alertId", "sos_ws_001",
+                        "latitude", 16.8409,
+                        "longitude", 96.1735,
+                        "message", "Need help via WS",
+                        "address", "Downtown Yangon"
+                )
+        ));
+        syncWebSocketHandler.handleMessage(session, new TextMessage(sosEvent));
+
+        assertTrue(emergencyAlertRepository.findById("sos_ws_001").isPresent());
+
+        // Send LOCATION_UPDATE via WebSocket
+        String locEvent = objectMapper.writeValueAsString(Map.of(
+                "action", "EVENT",
+                "event", "LOCATION_UPDATE",
+                "coupleSpaceId", SPACE_ID,
+                "topic", "/topic/couple." + SPACE_ID + ".location",
+                "data", Map.of(
+                        "latitude", 16.8500,
+                        "longitude", 96.1800,
+                        "batteryLevel", 64
+                )
+        ));
+        syncWebSocketHandler.handleMessage(session, new TextMessage(locEvent));
+
+        UserEntity updated = userRepository.findById(USER_ID).orElseThrow();
+        assertEquals(16.8500, updated.getLastLatitude());
+        assertEquals(96.1800, updated.getLastLongitude());
+        assertEquals(64, updated.getBatteryLevel());
+
+        // Attempt foreign coupleSpaceId -> must NOT persist
+        String spoofEvent = objectMapper.writeValueAsString(Map.of(
+                "action", "EVENT",
+                "event", "EMERGENCY_ALERT",
+                "coupleSpaceId", "space_other_999",
+                "topic", "/topic/couple.space_other_999.emergency",
+                "data", Map.of("alertId", "sos_spoof_001", "latitude", 1.0, "longitude", 2.0)
+        ));
+        syncWebSocketHandler.handleMessage(session, new TextMessage(spoofEvent));
+        assertTrue(emergencyAlertRepository.findById("sos_spoof_001").isEmpty());
+
+        // Resolve via WebSocket
+        String resolveEvent = objectMapper.writeValueAsString(Map.of(
+                "action", "EVENT",
+                "event", "EMERGENCY_RESOLVED",
+                "coupleSpaceId", SPACE_ID,
+                "topic", "/topic/couple." + SPACE_ID + ".emergency",
+                "data", Map.of("alertId", "sos_ws_001")
+        ));
+        syncWebSocketHandler.handleMessage(session, new TextMessage(resolveEvent));
+        assertTrue(emergencyAlertRepository.findById("sos_ws_001").orElseThrow().isAcknowledged());
+
+        syncWebSocketHandler.afterConnectionClosed(session, org.springframework.web.socket.CloseStatus.NORMAL);
     }
 
     @Test

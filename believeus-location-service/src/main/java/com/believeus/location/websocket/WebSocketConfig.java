@@ -12,10 +12,12 @@ import org.springframework.web.socket.config.annotation.WebSocketHandlerRegistry
 public class WebSocketConfig implements WebSocketConfigurer {
 
     private final SyncWebSocketHandler syncWebSocketHandler;
+    private final JwtWebSocketHandshakeInterceptor jwtWebSocketHandshakeInterceptor;
 
     @Override
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
         registry.addHandler(syncWebSocketHandler, "/ws", "/ws/**")
+                .addInterceptors(jwtWebSocketHandshakeInterceptor)
                 .setAllowedOriginPatterns("*");
     }
 }

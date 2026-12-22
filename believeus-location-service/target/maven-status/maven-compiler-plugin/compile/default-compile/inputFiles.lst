@@ -1,7 +1,6 @@
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/BelieveUsLocationApplication.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/config/DataInitializer.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/config/MailConfig.java
-/Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/config/MqttProperties.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/config/WebCorsConfig.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/controller/AuthController.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/controller/ChatController.java
@@ -16,6 +15,7 @@
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/entity/ChatMessageEntity.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/entity/CoupleSpaceEntity.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/entity/EmailOtpEntity.java
+/Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/entity/EmergencyAlertEntity.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/entity/GiftTransactionEntity.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/entity/LocationArrivalLog.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/entity/MilestoneEntity.java
@@ -48,11 +48,10 @@
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/model/dto/SendSafetyNudgeRequest.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/model/dto/UserProfileDto.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/model/dto/VerifyEmailOtpRequest.java
-/Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/mqtt/EmbeddedMqttBroker.java
-/Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/mqtt/MqttEmergencyConnector.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/repository/ChatMessageRepository.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/repository/CoupleSpaceRepository.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/repository/EmailOtpRepository.java
+/Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/repository/EmergencyAlertRepository.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/repository/GiftTransactionRepository.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/repository/LocationArrivalLogRepository.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/repository/MilestoneRepository.java
@@ -67,6 +66,7 @@
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/service/ChatService.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/service/EmailOtpAttemptService.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/service/EmailService.java
+/Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/service/EmergencyAlertService.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/service/FirebaseMessagingService.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/service/GeocodingService.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/service/GiftingService.java
@@ -76,6 +76,7 @@
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/service/MilestoneService.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/service/PairingService.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/websocket/CoupleEventPublisher.java
+/Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/websocket/JwtWebSocketHandshakeInterceptor.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/websocket/NoOpCoupleEventPublisher.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/websocket/RedisCoupleEventListener.java
 /Users/yanlynnaung/Personal_Flutter/BelieveUs/backend/believeus-location-service/src/main/java/com/believeus/location/websocket/RedisCoupleEventPublisher.java

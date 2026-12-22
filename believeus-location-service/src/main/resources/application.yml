@@ -68,17 +68,6 @@ believeus:
     stationary-radius-meters: 75.0
     stationary-duration-minutes: 5
     departure-radius-meters: 200.0
-  mqtt:
-    enabled: ${MQTT_ENABLED:true}
-    broker-url: ${MQTT_BROKER_URL:tcp://localhost:1883}
-    client-id: believeus-backend-sos
-    clean-session: false
-    keep-alive-seconds: 30
-    qos: 1
-    embedded:
-      enabled: ${MQTT_EMBEDDED_ENABLED:true}
-      port: ${MQTT_PORT:1883}
-      host: ${MQTT_HOST:0.0.0.0}
 
 # ==============================================================================
 # Development Profile (Persistent H2 File-Based Database for Local Testing)
