@@ -364,6 +364,29 @@ public class LocationArrivalService {
 
     @Transactional(readOnly = true)
     public Optional<LocationArrivalLog> getLatestLocation(String userId) {
-        return arrivalLogRepository.findFirstByUserIdOrderByArrivedAtDesc(userId);
+        Optional<LocationArrivalLog> logOpt = arrivalLogRepository.findFirstByUserIdOrderByLastUpdatedAtDesc(userId);
+        if (logOpt.isPresent()) {
+            return logOpt;
+        }
+        return userRepository.findById(userId)
+                .filter(u -> u.getLastLatitude() != null && u.getLastLongitude() != null)
+                .map(u -> LocationArrivalLog.builder()
+                        .coupleSpaceId(u.getCoupleSpaceId())
+                        .userId(u.getId())
+                        .latitude(u.getLastLatitude())
+                        .longitude(u.getLastLongitude())
+                        .addressLine(u.getLastAddress() != null && !u.getLastAddress().isBlank()
+                                ? u.getLastAddress()
+                                : "Live GPS")
+                        .placeName(u.getLastAddress() != null && !u.getLastAddress().isBlank()
+                                ? u.getLastAddress().split(",")[0].trim()
+                                : "Live Location")
+                        .status(MovementStatus.STATIONARY)
+                        .speedKmh(0.0)
+                        .batteryLevel(u.getBatteryLevel() != null ? u.getBatteryLevel() : 100)
+                        .isCharging(false)
+                        .arrivedAt(LocalDateTime.now())
+                        .lastUpdatedAt(LocalDateTime.now())
+                        .build());
     }
 }

@@ -316,6 +316,13 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
                 }
                 if (effectiveUserId != null) {
                     data.put("senderId", effectiveUserId);
+                    data.put("userId", effectiveUserId);
+                }
+                if (!data.containsKey("speedKmh") && data.containsKey("speed")) {
+                    Double speedMs = toNullableDouble(data.get("speed"));
+                    if (speedMs != null && speedMs >= 0.0) {
+                        data.put("speedKmh", speedMs * 3.6);
+                    }
                 }
                 data.put("coupleSpaceId", effectiveSpaceId);
                 broadcastToCoupleTopic(effectiveSpaceId, "location", "LOCATION_UPDATE", data);
