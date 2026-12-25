@@ -6,6 +6,7 @@ import com.believeus.location.model.dto.AddTrustedPlaceRequest;
 import com.believeus.location.model.dto.ArrivalLogResponse;
 import com.believeus.location.model.dto.LocationHeartbeatRequest;
 import com.believeus.location.model.dto.SendSafetyNudgeRequest;
+import com.believeus.location.model.dto.UpdateTrustedPlaceRequest;
 import com.believeus.location.security.SecurityContextUtil;
 import com.believeus.location.service.LocationArrivalService;
 import jakarta.validation.Valid;
@@ -82,7 +83,7 @@ public class LocationArrivalController {
         return ResponseEntity.ok(locationArrivalService.getTrustedPlaces(userId));
     }
 
-    @PostMapping("/places")
+    @PostMapping({"/places", "/trusted-places"})
     public ResponseEntity<TrustedPlace> addTrustedPlace(
             @Valid @RequestBody AddTrustedPlaceRequest request
     ) {
@@ -91,6 +92,29 @@ public class LocationArrivalController {
             request.setUserId(currentUserId);
         }
         return ResponseEntity.ok(locationArrivalService.addTrustedPlace(request));
+    }
+
+    @PutMapping({"/places/{id}", "/trusted-places/{id}"})
+    public ResponseEntity<TrustedPlace> updateTrustedPlace(
+            @PathVariable Long id,
+            @Valid @RequestBody UpdateTrustedPlaceRequest request
+    ) {
+        String currentUserId = SecurityContextUtil.getCurrentUserId();
+        String currentSpaceId = SecurityContextUtil.getCurrentCoupleSpaceId();
+        return locationArrivalService
+                .updateTrustedPlace(id, currentUserId, currentSpaceId, request)
+                .map(ResponseEntity::ok)
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    @DeleteMapping({"/places/{id}", "/trusted-places/{id}"})
+    public ResponseEntity<Void> deleteTrustedPlace(@PathVariable Long id) {
+        String currentUserId = SecurityContextUtil.getCurrentUserId();
+        String currentSpaceId = SecurityContextUtil.getCurrentCoupleSpaceId();
+        boolean deleted = locationArrivalService.deleteTrustedPlace(id, currentUserId, currentSpaceId);
+        return deleted
+                ? ResponseEntity.noContent().build()
+                : ResponseEntity.notFound().build();
     }
 
     @PostMapping("/nudge")

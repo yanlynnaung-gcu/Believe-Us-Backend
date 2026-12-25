@@ -6,10 +6,12 @@ import com.believeus.location.model.MovementStatus;
 import com.believeus.location.model.dto.AddTrustedPlaceRequest;
 import com.believeus.location.model.dto.LocationHeartbeatRequest;
 import com.believeus.location.model.dto.SendSafetyNudgeRequest;
+import com.believeus.location.model.dto.UpdateTrustedPlaceRequest;
 import com.believeus.location.repository.LocationArrivalLogRepository;
 import com.believeus.location.repository.TrustedPlaceRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -334,6 +336,77 @@ public class LocationArrivalService {
                 .build();
 
         return trustedPlaceRepository.save(place);
+    }
+
+    private void assertCanModifyPlace(
+            TrustedPlace place,
+            String currentUserId,
+            String currentCoupleSpaceId
+    ) {
+        boolean isOwner = currentUserId != null && !currentUserId.isBlank()
+                && currentUserId.equals(place.getUserId());
+        boolean sameCouple = currentCoupleSpaceId != null && !currentCoupleSpaceId.isBlank()
+                && place.getCoupleSpaceId() != null
+                && currentCoupleSpaceId.equals(place.getCoupleSpaceId());
+
+        if (!isOwner && !sameCouple) {
+            throw new AccessDeniedException("You do not have permission to modify this trusted place.");
+        }
+    }
+
+    @Transactional
+    public Optional<TrustedPlace> updateTrustedPlace(
+            Long id,
+            String currentUserId,
+            String currentCoupleSpaceId,
+            UpdateTrustedPlaceRequest request
+    ) {
+        Optional<TrustedPlace> existingOpt = trustedPlaceRepository.findById(id);
+        if (existingOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        TrustedPlace place = existingOpt.get();
+        assertCanModifyPlace(place, currentUserId, currentCoupleSpaceId);
+
+        if (request.getName() != null && !request.getName().isBlank()) {
+            place.setName(request.getName().trim());
+        }
+        if (request.getIconName() != null && !request.getIconName().isBlank()) {
+            place.setIconName(request.getIconName().trim());
+        }
+        if (request.getLatitude() != null) {
+            place.setLatitude(request.getLatitude());
+        }
+        if (request.getLongitude() != null) {
+            place.setLongitude(request.getLongitude());
+        }
+        if (request.getRadiusMeters() != null && request.getRadiusMeters() > 0) {
+            place.setRadiusMeters(request.getRadiusMeters());
+        }
+        if (request.getNotifyArrival() != null) {
+            place.setNotifyArrival(request.getNotifyArrival());
+        }
+        if (request.getNotifyDeparture() != null) {
+            place.setNotifyDeparture(request.getNotifyDeparture());
+        }
+
+        return Optional.of(trustedPlaceRepository.save(place));
+    }
+
+    @Transactional
+    public boolean deleteTrustedPlace(
+            Long id,
+            String currentUserId,
+            String currentCoupleSpaceId
+    ) {
+        Optional<TrustedPlace> existingOpt = trustedPlaceRepository.findById(id);
+        if (existingOpt.isEmpty()) {
+            return false;
+        }
+        TrustedPlace place = existingOpt.get();
+        assertCanModifyPlace(place, currentUserId, currentCoupleSpaceId);
+        trustedPlaceRepository.delete(place);
+        return true;
     }
 
     public boolean sendSafetyNudge(SendSafetyNudgeRequest request) {
