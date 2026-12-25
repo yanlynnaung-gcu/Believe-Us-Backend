@@ -255,6 +255,20 @@ public class PairingService {
 
         LocalDateTime serverNowUtc = LocalDateTime.now(java.time.ZoneOffset.UTC);
 
+        UserProfileDto myDto = UserProfileDto.fromEntity(myUser);
+        if (myDto != null) {
+            SyncWebSocketHandler.CallStatusSnapshot myCall = syncWebSocketHandler.getCallStatus(myId);
+            myDto.setIsInCall(myCall.isInCall());
+            myDto.setCallType(myCall.callType());
+        }
+
+        UserProfileDto partnerDto = UserProfileDto.fromEntity(partnerUser);
+        if (partnerDto != null) {
+            SyncWebSocketHandler.CallStatusSnapshot partnerCall = syncWebSocketHandler.getCallStatus(partnerId);
+            partnerDto.setIsInCall(partnerCall.isInCall());
+            partnerDto.setCallType(partnerCall.callType());
+        }
+
         return CoupleSummaryResponse.builder()
                 .coupleSpaceId(space.getId())
                 .coverPhotoUrl(space.getCoverPhotoUrl())
@@ -264,8 +278,8 @@ public class PairingService {
                 .createdAt(space.getPairedAt())
                 .serverTime(serverNowUtc)
                 .daysTogether(daysTogether)
-                .myProfile(UserProfileDto.fromEntity(myUser))
-                .partnerProfile(UserProfileDto.fromEntity(partnerUser))
+                .myProfile(myDto)
+                .partnerProfile(partnerDto)
                 .build();
     }
 

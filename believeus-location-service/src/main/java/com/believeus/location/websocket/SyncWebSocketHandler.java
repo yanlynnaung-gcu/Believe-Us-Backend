@@ -29,7 +29,14 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
 
     private record LocationPersistSnapshot(double lat, double lng, long savedAtMs) {}
 
+    public record CallStatusSnapshot(boolean isInCall, String callType, long updatedAt) {
+        public static final CallStatusSnapshot IDLE = new CallStatusSnapshot(false, "NONE", 0L);
+    }
+
     private final Map<String, LocationPersistSnapshot> lastPersistedLocations = new ConcurrentHashMap<>();
+
+    // userId -> active call status snapshot (removed when idle or disconnected)
+    private final Map<String, CallStatusSnapshot> userCallStatusMap = new ConcurrentHashMap<>();
 
     private final ObjectMapper objectMapper;
     private final CoupleEventPublisher coupleEventPublisher;
@@ -313,6 +320,15 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
                 data.put("coupleSpaceId", effectiveSpaceId);
                 broadcastToCoupleTopic(effectiveSpaceId, "location", "LOCATION_UPDATE", data);
             }
+            case "CALL_STATUS_UPDATE", "CALL_STATUS_UPDATED" -> {
+                if (effectiveUserId == null || effectiveUserId.isBlank()) {
+                    sendJson(session, Map.of("event", "ERROR", "message", "Authenticated user required for CALL_STATUS_UPDATE"));
+                    return;
+                }
+                boolean inCall = toBoolean(data.get("isInCall"), toBoolean(data.get("inCall"), false));
+                String rawCallType = data.get("callType") != null ? String.valueOf(data.get("callType")) : null;
+                updateCallStatus(effectiveUserId, effectiveSpaceId, inCall, rawCallType);
+            }
             default -> {
                 String subTopic = extractSubTopic(topic, effectiveSpaceId);
                 if (effectiveUserId != null) {
@@ -438,6 +454,89 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
         return null;
     }
 
+    private boolean toBoolean(Object value, boolean fallback) {
+        if (value instanceof Boolean b) return b;
+        if (value instanceof String s) {
+            if ("true".equalsIgnoreCase(s)) return true;
+            if ("false".equalsIgnoreCase(s)) return false;
+        }
+        if (value instanceof Number n) return n.intValue() != 0;
+        return fallback;
+    }
+
+    private String normalizeCallType(boolean isInCall, String rawCallType) {
+        if (!isInCall) {
+            return "NONE";
+        }
+        if (rawCallType == null || rawCallType.isBlank()) {
+            return "CELLULAR";
+        }
+        String upper = rawCallType.trim().toUpperCase(Locale.ROOT);
+        return switch (upper) {
+            case "MULTIMEDIA", "VOIP" -> "MULTIMEDIA";
+            case "CELLULAR" -> "CELLULAR";
+            default -> "CELLULAR";
+        };
+    }
+
+    /**
+     * Updates a user's real-time call status and broadcasts it immediately
+     * to their bonded couple space over WebSocket.
+     */
+    public CallStatusSnapshot updateCallStatus(
+            String userId,
+            String coupleSpaceId,
+            boolean isInCall,
+            String rawCallType) {
+        long now = System.currentTimeMillis();
+        String normalizedType = normalizeCallType(isInCall, rawCallType);
+        CallStatusSnapshot snapshot = isInCall
+                ? new CallStatusSnapshot(true, normalizedType, now)
+                : new CallStatusSnapshot(false, "NONE", now);
+
+        if (userId != null && !userId.isBlank()) {
+            if (isInCall) {
+                userCallStatusMap.put(userId, snapshot);
+            } else {
+                userCallStatusMap.remove(userId);
+            }
+        }
+
+        if (coupleSpaceId != null && !coupleSpaceId.isBlank()) {
+            Map<String, Object> payload = new HashMap<>();
+            payload.put("userId", userId != null ? userId : "");
+            payload.put("senderId", userId != null ? userId : "");
+            payload.put("coupleSpaceId", coupleSpaceId);
+            payload.put("isInCall", snapshot.isInCall());
+            payload.put("callType", snapshot.callType());
+            payload.put("updatedAt", snapshot.updatedAt());
+            broadcastToCoupleTopic(coupleSpaceId, "status", "CALL_STATUS_UPDATED", payload);
+        }
+
+        log.debug("[WS Call Status] User: {}, Space: {}, inCall: {}, type: {}",
+                userId, coupleSpaceId, snapshot.isInCall(), snapshot.callType());
+        return snapshot;
+    }
+
+    /**
+     * Returns a user's active call status, resetting to idle if their WebSocket
+     * session is no longer online so the partner indicator never gets stuck.
+     */
+    public CallStatusSnapshot getCallStatus(String userId) {
+        if (userId == null || userId.isBlank()) {
+            return CallStatusSnapshot.IDLE;
+        }
+        CallStatusSnapshot snapshot = userCallStatusMap.get(userId);
+        if (snapshot == null || !snapshot.isInCall()) {
+            return CallStatusSnapshot.IDLE;
+        }
+        if (!isUserOnline(userId)) {
+            userCallStatusMap.remove(userId);
+            return CallStatusSnapshot.IDLE;
+        }
+        return snapshot;
+    }
+
     @Override
     public void handleTransportError(WebSocketSession session, Throwable exception) {
         log.warn("[WS Transport Error] Session ID: {}, Error: {}", session.getId(),
@@ -459,15 +558,36 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
         activeSessions.remove(sid);
         sessionLastSeenMap.remove(sid);
         String userId = sessionUserMap.remove(sid);
+        String spaceId = sessionSpaceMap.remove(sid);
+        removeSessionFromSpaceIndex(sid, spaceId);
+        sessionTopicsMap.remove(sid);
+
         if (userId != null) {
             // Atomic two-argument removal prevents a closing old socket from wiping a reconnected session
             if (userSessionMap.remove(userId, sid)) {
                 lastPersistedLocations.remove(userId);
+                CallStatusSnapshot prevCall = userCallStatusMap.remove(userId);
+                if (prevCall != null && prevCall.isInCall()) {
+                    String effectiveSpaceId = (spaceId != null && !spaceId.isBlank())
+                            ? spaceId
+                            : userRepository.findById(userId)
+                                    .map(com.believeus.location.entity.UserEntity::getCoupleSpaceId)
+                                    .orElse(null);
+                    if (effectiveSpaceId != null && !effectiveSpaceId.isBlank()) {
+                        Map<String, Object> resetPayload = new HashMap<>();
+                        resetPayload.put("userId", userId);
+                        resetPayload.put("senderId", userId);
+                        resetPayload.put("coupleSpaceId", effectiveSpaceId);
+                        resetPayload.put("isInCall", false);
+                        resetPayload.put("callType", "NONE");
+                        resetPayload.put("updatedAt", System.currentTimeMillis());
+                        broadcastToCoupleTopic(effectiveSpaceId, "status", "CALL_STATUS_UPDATED", resetPayload);
+                        log.info("[WS Disconnect Reset Call] User '{}' call status reset to NONE in space '{}'",
+                                userId, effectiveSpaceId);
+                    }
+                }
             }
         }
-        String spaceId = sessionSpaceMap.remove(sid);
-        removeSessionFromSpaceIndex(sid, spaceId);
-        sessionTopicsMap.remove(sid);
         log.info("[WS Disconnected] Session ID: {}, User: {}", sid, userId);
     }
 
@@ -510,6 +630,7 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
             WebSocketSession session = sid != null ? activeSessions.get(sid) : null;
             if (session == null || !session.isOpen() || isSessionStale(sid, now)) {
                 lastPersistedLocations.remove(entry.getKey());
+                userCallStatusMap.remove(entry.getKey());
                 return true;
             }
             return false;

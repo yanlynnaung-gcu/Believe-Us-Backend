@@ -25,6 +25,8 @@ public class UserProfileDto {
     private String lastAddress;
     private Integer batteryLevel;
     private Boolean isOnline;
+    private Boolean isInCall;
+    private String callType;
     private String fcmToken;
     private LocalDateTime anniversaryDate;
     private Boolean isProfileComplete;
@@ -51,6 +53,8 @@ public class UserProfileDto {
                 .lastAddress(entity.getLastAddress())
                 .batteryLevel(entity.getBatteryLevel())
                 .isOnline(entity.getIsOnline())
+                .isInCall(false)
+                .callType("NONE")
                 .fcmToken(entity.getFcmToken())
                 .anniversaryDate(entity.getAnniversaryDate())
                 .isProfileComplete(profileComplete)

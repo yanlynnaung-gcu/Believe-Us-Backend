@@ -1,8 +1,0 @@
-com/believeus/location/EmergencySOSIntegrationTest.class
-com/believeus/location/AuthAndPairingIntegrationTest.class
-com/believeus/location/CorsConfigurationIntegrationTest.class
-com/believeus/location/EmailOtpIntegrationTest.class
-com/believeus/location/FcmPushNotificationIntegrationTest.class
-com/believeus/location/SingleDeviceSessionSecurityIntegrationTest.class
-com/believeus/location/MultiCoupleDataIsolationAndSecurityTest.class
-com/believeus/location/LocationArrivalServiceTest.class
