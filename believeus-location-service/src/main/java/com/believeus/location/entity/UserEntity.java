@@ -35,6 +35,9 @@ public class UserEntity {
     @Column(nullable = false, length = 100)
     private String displayName;
 
+    @Column(length = 40)
+    private String partnerPhone;
+
     @Column(nullable = false, length = 20)
     private String role; // "BOYFRIEND" or "GIRLFRIEND"
 

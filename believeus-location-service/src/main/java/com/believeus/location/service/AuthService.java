@@ -380,6 +380,16 @@ public class AuthService {
             }
         }
 
+        if (updates.containsKey("partnerPhone")) {
+            Object rawPhone = updates.get("partnerPhone");
+            if (rawPhone instanceof String phoneStr) {
+                String trimmed = phoneStr.trim();
+                user.setPartnerPhone(trimmed.isEmpty() ? null : trimmed);
+            } else if (rawPhone == null) {
+                user.setPartnerPhone(null);
+            }
+        }
+
         if (updates.containsKey("role")) {
             String role = (String) updates.get("role");
             if (role != null && ("BOYFRIEND".equalsIgnoreCase(role) || "GIRLFRIEND".equalsIgnoreCase(role))) {

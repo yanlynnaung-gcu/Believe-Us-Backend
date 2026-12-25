@@ -15,6 +15,7 @@ public class UserProfileDto {
     private String id;
     private String email;
     private String displayName;
+    private String partnerPhone;
     private String role;
     private LocalDate birthday;
     private String avatarUrl;
@@ -43,6 +44,7 @@ public class UserProfileDto {
                 .id(entity.getId())
                 .email(entity.getEmail())
                 .displayName(entity.getDisplayName())
+                .partnerPhone(entity.getPartnerPhone())
                 .role(entity.getRole())
                 .birthday(entity.getBirthday())
                 .avatarUrl(entity.getAvatarUrl())
