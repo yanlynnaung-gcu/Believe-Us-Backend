@@ -36,6 +36,7 @@ public class SecurityConfig {
                         .requestMatchers("/api/v1/auth/**").permitAll()
                         .requestMatchers("/ws/**").permitAll()
                         .requestMatchers("/uploads/**", "/avatars/**", "/covers/**", "/audio/**").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/users/*/avatar", "/api/v1/couples/*/cover-photo").permitAll()
                         .requestMatchers("/h2-console/**").permitAll()
                         .requestMatchers("/error").permitAll()
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()

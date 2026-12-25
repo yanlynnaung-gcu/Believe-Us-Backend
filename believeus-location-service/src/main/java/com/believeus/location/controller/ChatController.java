@@ -12,8 +12,6 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -26,8 +24,7 @@ import java.util.UUID;
 public class ChatController {
 
     private final ChatService chatService;
-
-    private static final String AUDIO_DIR = "./uploads/audio";
+    private final UploadStorageHelper uploadStorageHelper;
 
     @PostMapping(value = {"/voice", "/upload-audio", "/audio"}, consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<Map<String, Object>> uploadVoiceMessage(
@@ -45,14 +42,20 @@ public class ChatController {
         }
 
         String prefix = "voice_" + UUID.randomUUID().toString().substring(0, 8);
-        String relativeUrl = UploadStorageHelper.saveValidatedAudio(
-                file, Paths.get(AUDIO_DIR), prefix, "/uploads/audio");
-        String filename = Path.of(relativeUrl).getFileName().toString();
-        log.info("Saved voice audio file: {}", relativeUrl);
+        String secureUrl = uploadStorageHelper.uploadAudio(
+                file,
+                UploadStorageHelper.FOLDER_AUDIO,
+                prefix
+        );
+        int lastSlash = secureUrl.lastIndexOf('/');
+        String filename = lastSlash >= 0 && lastSlash + 1 < secureUrl.length()
+                ? secureUrl.substring(lastSlash + 1)
+                : prefix;
+        log.info("Uploaded voice audio file to Cloudinary: {}", secureUrl);
 
         return ResponseEntity.ok(Map.of(
-                "audioUrl", relativeUrl,
-                "audioPath", relativeUrl,
+                "audioUrl", secureUrl,
+                "audioPath", secureUrl,
                 "filename", filename
         ));
     }

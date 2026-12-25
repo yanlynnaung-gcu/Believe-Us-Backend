@@ -1,5 +1,6 @@
 package com.believeus.location.entity;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
 import lombok.*;
 
@@ -41,6 +42,15 @@ public class UserEntity {
 
     @Column(length = 500)
     private String avatarUrl;
+
+    @Basic(fetch = FetchType.LAZY)
+    @Column(columnDefinition = "BYTEA")
+    @JsonIgnore
+    @ToString.Exclude
+    private byte[] avatarData;
+
+    @Column(length = 100)
+    private String avatarContentType;
 
     @Column(length = 64)
     private String partnerId;

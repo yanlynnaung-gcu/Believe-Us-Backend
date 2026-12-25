@@ -1,62 +1,224 @@
 package com.believeus.location.service;
 
+import com.cloudinary.Cloudinary;
+import com.cloudinary.utils.ObjectUtils;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
 import org.springframework.web.multipart.MultipartFile;
 
+import javax.imageio.IIOImage;
+import javax.imageio.ImageIO;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
+import javax.imageio.stream.MemoryCacheImageOutputStream;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.util.Iterator;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * Shared validation and safe disk-storage helper for multipart image and audio uploads.
+ * Shared validation, image compression, and Cloudinary upload helper
+ * for user avatars, couple cover photos, and chat voice messages.
  */
+@Component
+@RequiredArgsConstructor
 @Slf4j
-public final class UploadStorageHelper {
+public class UploadStorageHelper {
+
+    public static final String FOLDER_AVATARS = "believeus/avatars";
+    public static final String FOLDER_COVERS = "believeus/covers";
+    public static final String FOLDER_AUDIO = "believeus/audio";
 
     private static final Set<String> ALLOWED_IMAGE_EXTENSIONS = Set.of("jpg", "jpeg", "png", "webp", "gif");
     private static final Set<String> ALLOWED_AUDIO_EXTENSIONS = Set.of("m4a", "mp3", "wav", "ogg", "aac", "mp4");
     private static final Pattern SAFE_ID_PATTERN = Pattern.compile("[^a-zA-Z0-9_-]");
 
-    private UploadStorageHelper() {}
+    private final Cloudinary cloudinary;
 
-    public static String saveValidatedImage(MultipartFile file, Path baseDir, String ownerId, String urlPrefix) throws IOException {
-        String ext = validateExtensionAndMime(file, ALLOWED_IMAGE_EXTENSIONS, "image/", "image/svg+xml", "image");
-        String safeOwner = sanitizeId(ownerId);
-        String filename = safeOwner + "_" + System.currentTimeMillis() + "." + ext;
-        writeSafely(file, baseDir, filename);
-        return urlPrefix + "/" + filename;
+    public record ProcessedImage(byte[] data, String contentType) {}
+
+    public boolean isCloudinaryConfigured() {
+        return cloudinary != null
+                && cloudinary.config != null
+                && cloudinary.config.cloudName != null
+                && !cloudinary.config.cloudName.isBlank()
+                && cloudinary.config.apiKey != null
+                && !cloudinary.config.apiKey.isBlank()
+                && cloudinary.config.apiSecret != null
+                && !cloudinary.config.apiSecret.isBlank();
     }
 
-    public static String saveValidatedAudio(MultipartFile file, Path baseDir, String filenamePrefix, String urlPrefix) throws IOException {
-        String ext = validateExtensionAndMime(file, ALLOWED_AUDIO_EXTENSIONS, "audio/", null, "audio");
-        String safePrefix = sanitizeId(filenamePrefix);
-        String filename = safePrefix + "_" + System.currentTimeMillis() + "." + ext;
-        writeSafely(file, baseDir, filename);
-        return urlPrefix + "/" + filename;
+    private void ensureCloudinaryConfigured() {
+        if (!isCloudinaryConfigured()) {
+            throw new IllegalStateException(
+                    "Cloudinary is not configured. Please set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.");
+        }
     }
 
-    public static void deletePreviousFile(String previousUrl, String expectedPrefix, Path baseDir) {
-        if (previousUrl == null || previousUrl.isBlank() || !previousUrl.startsWith(expectedPrefix + "/")) {
-            return;
+    /**
+     * Validates, compresses, and uploads an image to Cloudinary and returns its HTTPS {@code secure_url}.
+     */
+    public String uploadImage(
+            MultipartFile file,
+            String folder,
+            String ownerId,
+            int maxDimension,
+            float jpegQuality) throws IOException {
+        ensureCloudinaryConfigured();
+        ProcessedImage processed = validateAndCompressImage(file, maxDimension, jpegQuality);
+        String publicId = sanitizeId(ownerId) + "_" + System.currentTimeMillis();
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> result = cloudinary.uploader().upload(
+                processed.data(),
+                ObjectUtils.asMap(
+                        "folder", folder,
+                        "public_id", publicId,
+                        "resource_type", "image",
+                        "overwrite", true
+                )
+        );
+        return extractSecureUrl(result);
+    }
+
+    /**
+     * Validates and uploads a voice message audio file to Cloudinary using {@code resource_type=auto}
+     * and returns its HTTPS {@code secure_url}.
+     */
+    public String uploadAudio(
+            MultipartFile file,
+            String folder,
+            String filenamePrefix) throws IOException {
+        ensureCloudinaryConfigured();
+        validateExtensionAndMime(file, ALLOWED_AUDIO_EXTENSIONS, "audio/", null, "audio");
+        String publicId = sanitizeId(filenamePrefix) + "_" + System.currentTimeMillis();
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> result = cloudinary.uploader().upload(
+                file.getBytes(),
+                ObjectUtils.asMap(
+                        "resource_type", "auto",
+                        "folder", folder,
+                        "public_id", publicId,
+                        "overwrite", true
+                )
+        );
+        return extractSecureUrl(result);
+    }
+
+    private static String extractSecureUrl(Map<String, Object> uploadResult) {
+        if (uploadResult == null) {
+            throw new IllegalStateException("Cloudinary upload returned an empty response.");
         }
-        String fileName = previousUrl.substring(expectedPrefix.length() + 1);
-        if (fileName.isBlank() || fileName.contains("/") || fileName.contains("\\") || fileName.contains("..")) {
-            return;
+        Object secureUrl = uploadResult.get("secure_url");
+        if (secureUrl instanceof String url && !url.isBlank()) {
+            return url;
         }
+        Object fallbackUrl = uploadResult.get("url");
+        if (fallbackUrl instanceof String url && !url.isBlank()) {
+            return url.startsWith("http://") ? "https://" + url.substring("http://".length()) : url;
+        }
+        throw new IllegalStateException("Cloudinary upload did not return a secure_url.");
+    }
+
+    /**
+     * Validates an uploaded image, optionally resizes it to fit within {@code maxDimension},
+     * and compresses it as JPEG for fast upload and delivery.
+     * Falls back safely to validated raw bytes if the JDK cannot decode the format (e.g., WebP).
+     */
+    public static ProcessedImage validateAndCompressImage(
+            MultipartFile file,
+            int maxDimension,
+            float jpegQuality) throws IOException {
+        String ext = validateExtensionAndMime(
+                file, ALLOWED_IMAGE_EXTENSIONS, "image/", "image/svg+xml", "image");
+        byte[] originalBytes = file.getBytes();
+        String fallbackContentType = resolveImageContentType(ext, file.getContentType());
+
         try {
-            Path normalizedBase = baseDir.toAbsolutePath().normalize();
-            Path target = normalizedBase.resolve(fileName).normalize();
-            if (target.startsWith(normalizedBase)) {
-                Files.deleteIfExists(target);
+            BufferedImage source = ImageIO.read(new ByteArrayInputStream(originalBytes));
+            if (source == null) {
+                return new ProcessedImage(originalBytes, fallbackContentType);
             }
-        } catch (IOException e) {
-            log.warn("[Upload Cleanup] Failed to remove old file '{}': {}", previousUrl, e.getMessage());
+
+            int width = source.getWidth();
+            int height = source.getHeight();
+            boolean resized = false;
+            int targetW = width;
+            int targetH = height;
+
+            if (width > maxDimension || height > maxDimension) {
+                double scale = Math.min((double) maxDimension / width, (double) maxDimension / height);
+                targetW = Math.max(1, (int) Math.round(width * scale));
+                targetH = Math.max(1, (int) Math.round(height * scale));
+                resized = true;
+            }
+
+            BufferedImage rgbImage = new BufferedImage(targetW, targetH, BufferedImage.TYPE_INT_RGB);
+            Graphics2D g = rgbImage.createGraphics();
+            try {
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g.setColor(Color.WHITE);
+                g.fillRect(0, 0, targetW, targetH);
+                g.drawImage(source, 0, 0, targetW, targetH, null);
+            } finally {
+                g.dispose();
+            }
+
+            byte[] compressed = encodeJpeg(rgbImage, jpegQuality);
+            if (compressed != null && (resized || compressed.length < originalBytes.length)) {
+                return new ProcessedImage(compressed, "image/jpeg");
+            }
+            return new ProcessedImage(originalBytes, fallbackContentType);
+        } catch (Exception e) {
+            log.warn("[Image Compression] Falling back to original validated bytes ({}): {}",
+                    fallbackContentType, e.getMessage());
+            return new ProcessedImage(originalBytes, fallbackContentType);
         }
+    }
+
+    private static byte[] encodeJpeg(BufferedImage image, float quality) throws IOException {
+        Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpeg");
+        if (!writers.hasNext()) {
+            return null;
+        }
+        ImageWriter writer = writers.next();
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (MemoryCacheImageOutputStream ios = new MemoryCacheImageOutputStream(baos)) {
+            writer.setOutput(ios);
+            ImageWriteParam param = writer.getDefaultWriteParam();
+            if (param.canWriteCompressed()) {
+                param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                param.setCompressionQuality(Math.max(0.1f, Math.min(1.0f, quality)));
+            }
+            writer.write(null, new IIOImage(image, null, null), param);
+        } finally {
+            writer.dispose();
+        }
+        return baos.toByteArray();
+    }
+
+    private static String resolveImageContentType(String ext, String rawContentType) {
+        if (rawContentType != null && rawContentType.toLowerCase(Locale.ROOT).startsWith("image/")) {
+            return rawContentType.toLowerCase(Locale.ROOT).trim();
+        }
+        return switch (ext) {
+            case "png" -> "image/png";
+            case "webp" -> "image/webp";
+            case "gif" -> "image/gif";
+            default -> "image/jpeg";
+        };
     }
 
     private static String validateExtensionAndMime(
@@ -89,18 +251,6 @@ public final class UploadStorageHelper {
         }
 
         return ext;
-    }
-
-    private static void writeSafely(MultipartFile file, Path baseDir, String filename) throws IOException {
-        Path normalizedBase = baseDir.toAbsolutePath().normalize();
-        Files.createDirectories(normalizedBase);
-        Path targetPath = normalizedBase.resolve(filename).normalize();
-        if (!targetPath.startsWith(normalizedBase)) {
-            throw new SecurityException("Invalid upload destination path.");
-        }
-        try (InputStream in = file.getInputStream()) {
-            Files.copy(in, targetPath, StandardCopyOption.REPLACE_EXISTING);
-        }
     }
 
     private static String sanitizeId(String raw) {

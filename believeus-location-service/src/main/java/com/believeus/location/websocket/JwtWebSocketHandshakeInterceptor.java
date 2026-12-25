@@ -1,5 +1,7 @@
 package com.believeus.location.websocket;
 
+import com.believeus.location.entity.UserEntity;
+import com.believeus.location.repository.UserRepository;
 import com.believeus.location.service.JwtTokenService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -26,6 +28,7 @@ public class JwtWebSocketHandshakeInterceptor implements HandshakeInterceptor {
     public static final String ATTR_ROLE = "wsRole";
 
     private final JwtTokenService jwtTokenService;
+    private final UserRepository userRepository;
 
     @Override
     public boolean beforeHandshake(
@@ -58,6 +61,23 @@ public class JwtWebSocketHandshakeInterceptor implements HandshakeInterceptor {
         String coupleSpaceId = (String) claims.get("coupleSpaceId");
         String email = (String) claims.get("email");
         String role = (String) claims.get("role");
+
+        // Fallback: if token was minted before pairing, load current coupleSpaceId from DB
+        if (coupleSpaceId == null || coupleSpaceId.isBlank()) {
+            try {
+                UserEntity user = userRepository.findById(userId).orElse(null);
+                if (user != null) {
+                    if (user.getCoupleSpaceId() != null && !user.getCoupleSpaceId().isBlank()) {
+                        coupleSpaceId = user.getCoupleSpaceId();
+                    }
+                    if (role == null || role.isBlank()) {
+                        role = user.getRole();
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("[WS Auth] Failed DB lookup for user '{}' coupleSpaceId: {}", userId, e.getMessage());
+            }
+        }
 
         attributes.put(ATTR_AUTHENTICATED, true);
         attributes.put(ATTR_USER_ID, userId);

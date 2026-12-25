@@ -6,6 +6,7 @@ import com.believeus.location.service.EmergencyAlertService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.*;
 import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
@@ -24,6 +25,7 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
     private static final int MAX_TOPICS_PER_SESSION = 16;
     private static final long LOCATION_PERSIST_MIN_INTERVAL_MS = 30_000L;
     private static final double LOCATION_PERSIST_MIN_DISTANCE_METERS = 25.0;
+    private static final long SESSION_HEARTBEAT_TIMEOUT_MS = 90_000L;
 
     private record LocationPersistSnapshot(double lat, double lng, long savedAtMs) {}
 
@@ -52,6 +54,9 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
     // session.getId() -> Set of subscribed topic strings (e.g., "/topic/couple.{id}.*")
     private final Map<String, Set<String>> sessionTopicsMap = new ConcurrentHashMap<>();
 
+    // session.getId() -> last activity/heartbeat timestamp (ms)
+    private final Map<String, Long> sessionLastSeenMap = new ConcurrentHashMap<>();
+
     public SyncWebSocketHandler(
             ObjectMapper objectMapper,
             @Lazy CoupleEventPublisher coupleEventPublisher,
@@ -71,6 +76,7 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
 
         activeSessions.put(safeSession.getId(), safeSession);
         sessionTopicsMap.put(safeSession.getId(), ConcurrentHashMap.newKeySet());
+        sessionLastSeenMap.put(safeSession.getId(), System.currentTimeMillis());
 
         Map<String, Object> attrs = safeAttributes(safeSession);
         if (Boolean.TRUE.equals(attrs.get(JwtWebSocketHandshakeInterceptor.ATTR_AUTHENTICATED))) {
@@ -90,6 +96,7 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
 
     @Override
     protected void handleTextMessage(WebSocketSession session, TextMessage message) {
+        sessionLastSeenMap.put(session.getId(), System.currentTimeMillis());
         try {
             String payload = message.getPayload();
             @SuppressWarnings("unchecked")
@@ -132,6 +139,19 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
 
         String effectiveUserId = isAuthenticated ? verifiedUserId : requestedUserId;
         if (isAuthenticated && requestedSpaceId != null && !requestedSpaceId.isBlank()) {
+            // If this socket connected before pairing completed, refresh coupleSpaceId from DB once
+            if ((verifiedSpaceId == null || verifiedSpaceId.isBlank()) && verifiedUserId != null) {
+                String dbSpaceId = userRepository.findById(verifiedUserId)
+                        .map(com.believeus.location.entity.UserEntity::getCoupleSpaceId)
+                        .orElse(null);
+                if (dbSpaceId != null && !dbSpaceId.isBlank()) {
+                    verifiedSpaceId = dbSpaceId;
+                    Map<String, Object> sessionAttrs = session.getAttributes();
+                    if (sessionAttrs != null) {
+                        sessionAttrs.put(JwtWebSocketHandshakeInterceptor.ATTR_COUPLE_SPACE_ID, dbSpaceId);
+                    }
+                }
+            }
             if (verifiedSpaceId == null || !verifiedSpaceId.equals(requestedSpaceId)) {
                 log.warn("[WS Auth] Session '{}' denied subscribe to foreign space '{}'", session.getId(), requestedSpaceId);
                 sendJson(session, Map.of(
@@ -148,6 +168,7 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
         if (effectiveUserId != null && !effectiveUserId.isBlank()) {
             userSessionMap.put(effectiveUserId, session.getId());
             sessionUserMap.put(session.getId(), effectiveUserId);
+            sessionLastSeenMap.put(session.getId(), System.currentTimeMillis());
             log.info("[WS Subscribed User] User: '{}' mapped to Session '{}'", effectiveUserId, session.getId());
         }
 
@@ -436,6 +457,7 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
 
     private void cleanupSession(String sid) {
         activeSessions.remove(sid);
+        sessionLastSeenMap.remove(sid);
         String userId = sessionUserMap.remove(sid);
         if (userId != null) {
             // Atomic two-argument removal prevents a closing old socket from wiping a reconnected session
@@ -447,6 +469,51 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
         removeSessionFromSpaceIndex(sid, spaceId);
         sessionTopicsMap.remove(sid);
         log.info("[WS Disconnected] Session ID: {}, User: {}", sid, userId);
+    }
+
+    private boolean isSessionStale(String sid, long nowMs) {
+        Long lastSeen = sessionLastSeenMap.get(sid);
+        return lastSeen == null || (nowMs - lastSeen) > SESSION_HEARTBEAT_TIMEOUT_MS;
+    }
+
+    /**
+     * Periodically evicts closed, orphaned, or heartbeat-timed-out WebSocket sessions
+     * so stale mappings in userSessionMap cannot trigger false requiresApproval checks.
+     */
+    @Scheduled(fixedDelay = 30_000L)
+    public void evictStaleSessions() {
+        long now = System.currentTimeMillis();
+        List<String> staleIds = new ArrayList<>();
+
+        for (Map.Entry<String, WebSocketSession> entry : activeSessions.entrySet()) {
+            String sid = entry.getKey();
+            WebSocketSession session = entry.getValue();
+            if (session == null || !session.isOpen() || isSessionStale(sid, now)) {
+                staleIds.add(sid);
+            }
+        }
+
+        for (String sid : staleIds) {
+            WebSocketSession session = activeSessions.get(sid);
+            log.info("[WS Evict Stale] Removing stale/closed session '{}'", sid);
+            cleanupSession(sid);
+            if (session != null && session.isOpen()) {
+                try {
+                    session.close(CloseStatus.SESSION_NOT_RELIABLE);
+                } catch (IOException ignored) {}
+            }
+        }
+
+        // Remove any orphaned userSessionMap entries pointing to removed sessions
+        userSessionMap.entrySet().removeIf(entry -> {
+            String sid = entry.getValue();
+            WebSocketSession session = sid != null ? activeSessions.get(sid) : null;
+            if (session == null || !session.isOpen() || isSessionStale(sid, now)) {
+                lastPersistedLocations.remove(entry.getKey());
+                return true;
+            }
+            return false;
+        });
     }
 
     /**
@@ -543,16 +610,28 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
     }
 
     /**
-     * Checks if a user currently has an active, open WebSocket session.
+     * Checks if a user currently has an active, open, non-stale WebSocket session.
+     * Evicts stale/disconnected mappings immediately to prevent false requiresApproval checks.
      */
     public boolean isUserOnline(String userId) {
         if (userId == null) return false;
         String sid = userSessionMap.get(userId);
-        if (sid != null) {
-            WebSocketSession session = activeSessions.get(sid);
-            return session != null && session.isOpen();
+        if (sid == null) return false;
+
+        WebSocketSession session = activeSessions.get(sid);
+        long now = System.currentTimeMillis();
+        if (session == null || !session.isOpen() || isSessionStale(sid, now)) {
+            log.info("[WS Stale Session] Clearing stale mapping for user '{}' (session '{}')", userId, sid);
+            cleanupSession(sid);
+            userSessionMap.remove(userId, sid);
+            if (session != null && session.isOpen()) {
+                try {
+                    session.close(CloseStatus.SESSION_NOT_RELIABLE);
+                } catch (IOException ignored) {}
+            }
+            return false;
         }
-        return false;
+        return true;
     }
 
     /**
@@ -570,6 +649,9 @@ public class SyncWebSocketHandler extends TextWebSocketHandler {
                         "data", payload != null ? payload : Map.of(),
                         "timestamp", System.currentTimeMillis()
                 ));
+            } else {
+                cleanupSession(sid);
+                userSessionMap.remove(userId, sid);
             }
         }
     }

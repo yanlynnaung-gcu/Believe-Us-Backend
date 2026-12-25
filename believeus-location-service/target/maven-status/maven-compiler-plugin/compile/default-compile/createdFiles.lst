@@ -3,6 +3,7 @@ com/believeus/location/repository/CoupleSpaceRepository.class
 com/believeus/location/model/MovementStatus.class
 com/believeus/location/model/dto/AuthResponse.class
 com/believeus/location/entity/GiftTransactionEntity$GiftTransactionEntityBuilder.class
+com/believeus/location/service/UploadStorageHelper$ProcessedImage.class
 com/believeus/location/service/EmailService.class
 com/believeus/location/model/dto/ChatMessageDto.class
 com/believeus/location/websocket/RedisCoupleEventListener.class
@@ -97,6 +98,7 @@ com/believeus/location/config/WebCorsConfig.class
 com/believeus/location/websocket/SyncWebSocketHandler.class
 com/believeus/location/model/dto/MilestoneDto$MilestoneDtoBuilder.class
 com/believeus/location/repository/LocationArrivalLogRepository.class
+com/believeus/location/config/CloudinaryConfig.class
 com/believeus/location/model/dto/AuthResponse$AuthResponseBuilder.class
 com/believeus/location/model/dto/UserProfileDto.class
 com/believeus/location/repository/UserRepository.class

@@ -6,16 +6,16 @@ import com.believeus.location.service.PairingService;
 import com.believeus.location.service.UploadStorageHelper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.time.LocalDateTime;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 @RestController
 @RequestMapping("/api/v1/couples")
@@ -25,8 +25,10 @@ import java.util.Map;
 public class CoupleController {
 
     private final PairingService pairingService;
+    private final UploadStorageHelper uploadStorageHelper;
 
-    private static final String COVERS_DIR = "./uploads/covers";
+    private static final int COVER_MAX_DIMENSION = 1280;
+    private static final float COVER_JPEG_QUALITY = 0.82f;
 
     @PostMapping(value = "/{coupleSpaceId}/cover-photo", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<Map<String, String>> uploadCoverPhoto(
@@ -39,18 +41,39 @@ public class CoupleController {
             throw new IllegalArgumentException("Cannot upload empty couple cover photo.");
         }
 
-        Path baseDir = Paths.get(COVERS_DIR);
-        String previousCoverUrl = pairingService.getCoverPhotoUrl(coupleSpaceId);
-        String relativeUrl = UploadStorageHelper.saveValidatedImage(
-                file, baseDir, coupleSpaceId, "/uploads/covers");
-        pairingService.updateCoverPhoto(coupleSpaceId, relativeUrl);
-        UploadStorageHelper.deletePreviousFile(previousCoverUrl, "/uploads/covers", baseDir);
+        String secureUrl = uploadStorageHelper.uploadImage(
+                file,
+                UploadStorageHelper.FOLDER_COVERS,
+                coupleSpaceId,
+                COVER_MAX_DIMENSION,
+                COVER_JPEG_QUALITY
+        );
 
-        log.info("Saved couple cover photo for {}: {}", coupleSpaceId, relativeUrl);
+        pairingService.updateCoverPhoto(coupleSpaceId, secureUrl, null, null);
+
+        log.info("Uploaded couple cover photo to Cloudinary for {}: {}", coupleSpaceId, secureUrl);
 
         return ResponseEntity.ok(Map.of(
-                "coverPhotoUrl", relativeUrl
+                "coverPhotoUrl", secureUrl
         ));
+    }
+
+    @GetMapping("/{coupleSpaceId}/cover-photo")
+    public ResponseEntity<byte[]> getCoverPhoto(@PathVariable String coupleSpaceId) {
+        UploadStorageHelper.ProcessedImage image = pairingService.getCoverPhotoImage(coupleSpaceId);
+        if (image == null) {
+            return ResponseEntity.notFound().build();
+        }
+        MediaType mediaType;
+        try {
+            mediaType = MediaType.parseMediaType(image.contentType());
+        } catch (Exception ignored) {
+            mediaType = MediaType.IMAGE_JPEG;
+        }
+        return ResponseEntity.ok()
+                .contentType(mediaType)
+                .cacheControl(CacheControl.maxAge(365, TimeUnit.DAYS).cachePublic().immutable())
+                .body(image.data());
     }
 
     @GetMapping("/{coupleSpaceId}/summary")

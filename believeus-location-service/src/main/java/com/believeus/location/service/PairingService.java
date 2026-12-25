@@ -316,11 +316,37 @@ public class PairingService {
                 .orElse(null);
     }
 
+    @Transactional(readOnly = true)
+    public UploadStorageHelper.ProcessedImage getCoverPhotoImage(String coupleSpaceId) {
+        return coupleSpaceRepository.findById(coupleSpaceId)
+                .filter(s -> s.getCoverPhotoData() != null && s.getCoverPhotoData().length > 0)
+                .map(s -> new UploadStorageHelper.ProcessedImage(
+                        s.getCoverPhotoData(),
+                        s.getCoverPhotoContentType() != null && !s.getCoverPhotoContentType().isBlank()
+                                ? s.getCoverPhotoContentType()
+                                : "image/jpeg"
+                ))
+                .orElse(null);
+    }
+
     @Transactional
     public String updateCoverPhoto(String coupleSpaceId, String coverPhotoUrl) {
+        return updateCoverPhoto(coupleSpaceId, coverPhotoUrl, null, null);
+    }
+
+    @Transactional
+    public String updateCoverPhoto(
+            String coupleSpaceId,
+            String coverPhotoUrl,
+            byte[] coverPhotoData,
+            String coverPhotoContentType) {
         CoupleSpaceEntity space = coupleSpaceRepository.findById(coupleSpaceId)
                 .orElseThrow(() -> new IllegalArgumentException("Couple space not found: " + coupleSpaceId));
         space.setCoverPhotoUrl(coverPhotoUrl);
+        if (coverPhotoData != null && coverPhotoData.length > 0) {
+            space.setCoverPhotoData(coverPhotoData);
+            space.setCoverPhotoContentType(coverPhotoContentType);
+        }
         coupleSpaceRepository.save(space);
 
         syncWebSocketHandler.broadcastToCoupleSpace(coupleSpaceId, "COVER_PHOTO_UPDATED", Map.of(
@@ -332,7 +358,8 @@ public class PairingService {
                 "coverPhotoUrl", coverPhotoUrl
         ));
 
-        log.info("Updated cover photo for couple space {}: {}", coupleSpaceId, coverPhotoUrl);
+        log.info("Updated cover photo for couple space {}: {} ({} bytes)",
+                coupleSpaceId, coverPhotoUrl, coverPhotoData != null ? coverPhotoData.length : 0);
         return coverPhotoUrl;
     }
 

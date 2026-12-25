@@ -1,5 +1,6 @@
 package com.believeus.location.entity;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
 import lombok.*;
 
@@ -42,6 +43,15 @@ public class CoupleSpaceEntity {
 
     @Column(length = 500)
     private String coverPhotoUrl;
+
+    @Basic(fetch = FetchType.LAZY)
+    @Column(columnDefinition = "BYTEA")
+    @JsonIgnore
+    @ToString.Exclude
+    private byte[] coverPhotoData;
+
+    @Column(length = 100)
+    private String coverPhotoContentType;
 
     @Column(nullable = false)
     @Builder.Default
